@@ -28,7 +28,8 @@ std::string join_models_url(const std::string& base_url) {
 } // namespace
 
 ModelCatalog fetch_model_catalog(const std::string& base_url, const std::string& api_key,
-                                 long connect_timeout_ms, long total_timeout_ms) {
+                                 const std::string& proxy, long connect_timeout_ms,
+                                 long total_timeout_ms) {
     ModelCatalog out;
     if (base_url.empty()) {
         out.error = "base_url 为空";
@@ -66,6 +67,9 @@ ModelCatalog fetch_model_catalog(const std::string& base_url, const std::string&
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(easy, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(easy, CURLOPT_USERAGENT, "SimpleLLMAPI");
+    if (!proxy.empty()) {
+        curl_easy_setopt(easy, CURLOPT_PROXY, proxy.c_str());
+    }
 
     const CURLcode rc = curl_easy_perform(easy);
     long             status = 0;

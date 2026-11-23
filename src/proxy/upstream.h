@@ -18,6 +18,8 @@ struct UpstreamRequest {
     std::string                                       url;
     std::string                                       body;
     std::vector<std::pair<std::string, std::string>>  headers;
+    /// 代理 URL（http:// 或 socks5h:// 开头），空 = 直连。
+    std::string                                       proxy;
 };
 
 /// 三个回调都在 io 线程执行（引擎内部 post 过去），可以直接操作 Response。

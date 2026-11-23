@@ -206,6 +206,13 @@ void UpstreamEngine::thread_main() {
             curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE,
                              static_cast<curl_off_t>(job->req.body.size()));
             curl_easy_setopt(easy, CURLOPT_HTTPHEADER, slist);
+            if (!job->req.proxy.empty()) {
+                // 让 curl 按 URL 里的 scheme 认代理类型：http:// / socks5:// / socks5h://
+                curl_easy_setopt(easy, CURLOPT_PROXY, job->req.proxy.c_str());
+            } else {
+                // 直连时显式清掉：libcurl 不会读环境变量，但设成空串能挡掉编译期默认值。
+                curl_easy_setopt(easy, CURLOPT_PROXY, "");
+            }
             curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, &write_cb);
             curl_easy_setopt(easy, CURLOPT_WRITEDATA, job.get());
             curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, &header_cb);
