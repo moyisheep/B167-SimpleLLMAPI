@@ -182,8 +182,9 @@ private:
         }
 
         UpstreamRequest request;
-        request.url  = current_.base_url + "/chat/completions";
-        request.body = std::move(body);
+        request.url   = current_.base_url + "/chat/completions";
+        request.body  = std::move(body);
+        request.proxy = current_.proxy;
 
         request.headers.emplace_back("Content-Type", "application/json");
         request.headers.emplace_back("Accept", "text/event-stream");
@@ -527,9 +528,10 @@ void Agent::run_catalog_once() {
 
             std::string key = provider.api_key;
             if (key.empty() && !provider.api_keys.empty()) key = provider.api_keys.front();
+            const std::string proxy = effective_proxy(config->server, provider);
 
             ModelCatalog catalog =
-                fetch_model_catalog(provider.base_url, key, 5000, 15000);
+                fetch_model_catalog(provider.base_url, key, proxy, 5000, 15000);
             if (catalog.ok) {
                 found[provider.name] = std::move(catalog.models);
             } else {

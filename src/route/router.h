@@ -20,6 +20,8 @@ struct Candidate {
     std::string api_key;
     std::string base_url;
     std::string provider_name;
+    /// 这一候选实际要用的代理（已把 server.proxy 继承和 provider 覆盖算好），空 = 直连。
+    std::string proxy;
     double      score          = 0.0;
     /// 越小越优先，是候选排序的第一关键字（硬约束）。
     int         priority       = 1;

@@ -35,8 +35,7 @@ std::string key_fingerprint(const std::string& key) {
     return fmt::format("{:016x}", hash);
 }
 
-std::vector<std::string> split_tabs(std::string_view line) {
-    std::vector<std::string> out;
+std::vector<std::string> split_tabs(std::string_view line) {    std::vector<std::string> out;
     std::size_t start = 0;
     while (true) {
         const std::size_t pos = line.find('\t', start);
@@ -183,6 +182,7 @@ std::vector<Candidate> Router::candidates_for(const std::string& model, std::siz
                 candidate.api_key        = key.key;
                 candidate.base_url       = cfg.base_url;
                 candidate.provider_name  = cfg.name;
+                candidate.proxy          = effective_proxy(config_.server, cfg);
                 candidate.score          = base;
                 candidate.priority       = cfg.priority;
                 candidate.last_used_seq  = key.last_used_seq;

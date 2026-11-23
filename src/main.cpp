@@ -296,6 +296,18 @@ int main(int argc, char** argv) {
 #endif
         );
         std::printf("provider 数量：%zu\n", config.providers.size());
+        if (config.server.proxy.empty()) {
+            std::printf("上游代理：无（直连）\n");
+        } else {
+            std::printf("上游代理：%s\n", config.server.proxy.c_str());
+        }
+        std::size_t direct = 0;
+        for (const auto& p : config.providers) {
+            if (slapi::effective_proxy(config.server, p).empty()) ++direct;
+        }
+        if (direct > 0) {
+            std::printf("          其中 %zu 家直连（provider 里写了 off 或没继承到代理）\n", direct);
+        }
         if (config.server.discover_models) {
             std::printf("模型目录：自动发现开启（每 %d 秒向上游 /models 取一次，只做并集）\n",
                         config.server.discover_interval);
@@ -349,6 +361,9 @@ int main(int argc, char** argv) {
         }
         if (config.server.discover_models) {
             LOG_INFO("目录 : 自动发现开启，每 {} 秒刷新", config.server.discover_interval);
+        }
+        if (!config.server.proxy.empty()) {
+            LOG_INFO("代理 : {}", config.server.proxy);
         }
         for (const auto& provider : config.providers) {
             LOG_INFO("上游 : {} -> {} ({} 个模型)", provider.name,
