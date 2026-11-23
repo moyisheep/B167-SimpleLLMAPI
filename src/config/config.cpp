@@ -1,0 +1,118 @@
+#include "config/config.h"
+
+#include <toml++/toml.hpp>
+
+#include <cctype>
+#include <cstdlib>
+
+#include "common/log.h"
+
+namespace slapi {
+namespace {
+
+std::string upper_snake(std::string_view name) {
+    std::string out;
+    out.reserve(name.size());
+    for (const char c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c))) {
+            out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::filesystem::path default_config_path() {
+    const char* env = nullptr;
+#ifdef _WIN32
+    env = std::getenv("APPDATA");
+    if (env && *env) {
+        return std::filesystem::path(env) / "SimpleLLMAPI" / "simplellmapi.toml";
+    }
+#else
+    env = std::getenv("XDG_CONFIG_HOME");
+    if (env && *env) {
+        return std::filesystem::path(env) / "simplellmapi" / "simplellmapi.toml";
+    }
+    env = std::getenv("HOME");
+    if (env && *env) {
+        return std::filesystem::path(env) / ".config" / "simplellmapi" / "simplellmapi.toml";
+    }
+#endif
+    return std::filesystem::current_path() / "simplellmapi.toml";
+}
+
+void resolve_api_key_from_env(ProviderConfig& provider) {
+    if (!provider.api_key.empty()) return;
+    const std::string var = "SIMPLELLMAPI_" + upper_snake(provider.name) + "_KEY";
+    if (const char* value = std::getenv(var.c_str()); value && *value) {
+        provider.api_key = value;
+        LOG_DEBUG("provider '{}' 的密钥来自环境变量 {}", provider.name, var);
+    }
+}
+
+bool load_config(const std::filesystem::path& path, AppConfig& out, std::string& err) {
+    out = {};
+    out.source_path = path;
+
+    if (!std::filesystem::exists(path)) {
+        err = fmt::format("配置文件不存在：{}", path.string());
+        return false;
+    }
+
+    toml::table root;
+    try {
+        root = toml::parse_file(path.string());
+    } catch (const toml::parse_error& e) {
+        err = fmt::format("TOML 解析失败（{}）：{}", path.string(), e.description());
+        return false;
+    }
+
+    out.server.bind = root["server"]["bind"].value_or(std::string{"127.0.0.1"});
+    out.server.port = static_cast<int>(root["server"]["port"].value_or(std::int64_t{8787}));
+    out.server.max_header =
+        static_cast<std::size_t>(root["server"]["max_header_bytes"].value_or(std::int64_t{65536}));
+    out.server.max_body =
+        static_cast<std::size_t>(root["server"]["max_body_bytes"].value_or(std::int64_t{16777216}));
+
+    if (out.server.port <= 0 || out.server.port > 65535) {
+        err = fmt::format("端口不合法：{}", out.server.port);
+        return false;
+    }
+
+    if (const toml::array* providers = root["provider"].as_array()) {
+        for (const toml::node& node : *providers) {
+            const toml::table* table = node.as_table();
+            if (!table) continue;
+
+            ProviderConfig p;
+            p.name     = table->get("name")->value_or(std::string{});
+            p.base_url = table->get("base_url")->value_or(std::string{});
+            p.api_key  = table->get("api_key")->value_or(std::string{});
+
+            if (const toml::node* models = table->get("models")) {
+                if (const toml::array* arr = models->as_array()) {
+                    for (const toml::node& m : *arr) {
+                        if (auto v = m.value<std::string>()) p.models.push_back(*v);
+                    }
+                }
+            }
+
+            if (p.name.empty() || p.base_url.empty()) {
+                err = "provider 缺少 name 或 base_url";
+                return false;
+            }
+            while (!p.base_url.empty() && p.base_url.back() == '/') p.base_url.pop_back();
+
+            resolve_api_key_from_env(p);
+            out.providers.push_back(std::move(p));
+        }
+    }
+
+    return true;
+}
+
+} // namespace slapi

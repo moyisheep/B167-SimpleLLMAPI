@@ -1,0 +1,46 @@
+#pragma once
+
+#include <asio.hpp>
+
+#include <deque>
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace slapi {
+
+/// 一条下游 HTTP 响应。所有方法只能在 io 线程调用。
+/// 写失败（比如客户端提前断开）后自动进入 closed 状态，后续写入被静默丢弃。
+class Response : public std::enable_shared_from_this<Response> {
+public:
+    explicit Response(asio::ip::tcp::socket socket);
+
+    /// 一次性返回应答并关闭连接。
+    void send_json(int status, std::string body);
+
+    /// 开始 chunked 流式应答。之后用 write_chunk 逐块写。
+    void begin_chunked(int status, std::string_view content_type);
+    void write_chunk(std::string_view data);
+    void end_chunked();
+
+    void close_now();
+
+    bool closed() const { return closed_; }
+    bool headers_sent() const { return headers_sent_; }
+    bool streaming() const { return headers_sent_ && chunked_ && !closed_; }
+
+private:
+    void enqueue(std::string payload, bool last);
+    void do_write();
+    void close_socket();
+
+    asio::ip::tcp::socket  socket_;
+    std::deque<std::string> outbox_;
+    bool writing_             = false;
+    bool closed_              = false;
+    bool headers_sent_        = false;
+    bool chunked_             = false;
+    bool finish_when_drained_ = false;
+};
+
+} // namespace slapi

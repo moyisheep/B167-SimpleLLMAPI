@@ -1,0 +1,129 @@
+# 构建说明
+
+两种构建路径，二选一即可，产物都是同一个 `SimpleLLMAPI.exe`。
+
+## Windows（主力）：VS2019 + vcpkg
+
+### 前置
+
+| 组件 | 版本 | 说明 |
+|---|---|---|
+| Visual Studio 2019 | 16.11（MSVC 19.29） | 需勾选「使用 C++ 的桌面开发」+ Windows 10 SDK |
+| CMake | ≥ 3.21（建议 3.27） | 独立安装，加入 PATH |
+| vcpkg | 最新 | 见下 |
+
+> VS2019 自带 CMake 只有 3.20，`CMakePresets.json` 用的是 version 3，需要 ≥ 3.21。
+
+### 安装 vcpkg
+
+```bat
+git clone https://github.com/microsoft/vcpkg
+cd vcpkg
+bootstrap-vcpkg.bat
+setx VCPKG_ROOT "%CD%"
+```
+
+重新开一个终端让 `VCPKG_ROOT` 生效。
+
+### 锁定依赖基线（重要）
+
+vcpkg 官方把 VS2019 归为「预期支持」，稳定实测只到 VS2022。上游 port 会漂移，所以必须在项目里固定 commit：
+
+```bat
+cd <项目目录>
+vcpkg x-update-baseline --add-initial-baseline
+```
+
+这条命令会往 `vcpkg.json` 写入 `builtin-baseline`。**把它提交进仓库**，否则某天 `curl` 升级后 v142 编不过，会很难查。
+
+### 构建核心
+
+```bat
+cmake --preset vs2019-x64-release
+cmake --build --preset vs2019-x64-release
+```
+
+产物：`build\vs2019-x64-release\bin\SimpleLLMAPI.exe`
+
+首次构建会编译 `curl` / `asio` / `fmt` / `tomlplusplus`，约 5–10 分钟。
+
+### 构建含界面
+
+```bat
+cmake --preset vs2019-x64-release-ui
+cmake --build --preset vs2019-x64-release-ui
+```
+
+额外会编译 wxWidgets，首次约 15–25 分钟。产物多一个 `SimpleLLMAPI-UI.exe`。
+
+### 打包
+
+```bat
+cmake --install build\vs2019-x64-release --prefix dist\SimpleLLMAPI-x64
+```
+
+`install()` 已配置 `RUNTIME_DEPENDENCY_SET`，会把 `libcurl.dll` 等运行时 DLL 自动收进 `dist\SimpleLLMAPI-x64`，并排除 `system32` / `winsxs` 里的系统组件。
+
+## Linux：FetchContent
+
+```bash
+sudo apt install build-essential cmake libcurl4-openssl-dev
+
+cmake --preset linux-release
+cmake --build --preset linux-release -j8
+```
+
+产物：`build/linux-release/bin/SimpleLLMAPI`
+
+依赖（Asio / toml++ / fmt）由 `FetchContent` 从 GitHub 拉取，都是 header-only，只下载不编译。无网络环境请改用 vcpkg 或手工放置头文件。
+
+## 关键编译约定
+
+| 项 | 值 | 原因 |
+|---|---|---|
+| C++ 标准 | `/std:c++17` | VS2019 的 C++20 只是半成品，`std::format` 还要求 `/std:c++latest` |
+| 源码/执行字符集 | `/utf-8` | 界面和日志里的中文不正化会乱码 |
+| `__cplusplus` | `/Zc:__cplusplus` | 默认报 `199711L`，会让 simdjson 之类误判 |
+| 配置 | 只保留 `Release` | 当前阶段按约定只编 Release；`CMAKE_CONFIGURATION_TYPES` 已收敛 |
+| 静态/动态 | `x64-windows`（`/MD` + DLL） | vcpkg 最成熟的组合，避免 `LNK2038` |
+
+## 常见问题
+
+**LNK2038：RuntimeLibrary 不匹配**
+
+说明链路上混了 `/MT` 和 `/MD` 的产物。清掉 `build\` 和 vcpkg 的 `installed\` 后重来；不要手工拼装预编译库。
+
+**中文在控制台显示成方块**
+
+确认是 `/utf-8` 编译，并且 `main()` 里调用了 `SetConsoleOutputCP(CP_UTF8)`（已内置）。Windows Terminal 需要字体支持中文。
+
+**vcpkg 找不到 VS2019 / 报 toolset 不是 v142**
+
+preset 已设 `VCPKG_PLATFORM_TOOLSET=v142`。若仍失败，确认 VS2019 的 C++ 工作负载和 SDK 已装。
+
+**某个 port 在 v142 上编译失败**
+
+多半是 baseline 漂移。回退 `builtin-baseline` 到上一个可用 commit，或对该 port 写 `overrides`。
+
+**端口被占用**
+
+```
+SimpleLLMAPI.exe serve --port 8899
+```
+
+**Windows 防火墙弹窗**
+
+默认只绑 `127.0.0.1`，不会触发。要把服务开放到局域网才需要改 `bind` 并加防火墙规则。
+
+## 验证
+
+```bash
+./SimpleLLMAPI serve --config ./simplellmapi.toml --log-level debug
+curl http://127.0.0.1:8787/healthz
+curl http://127.0.0.1:8787/v1/models
+curl -N -X POST http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}],"stream":true}'
+```
+
+流式请求应该逐块出现，而不是等整段结束才一次性输出——这是本项目相对原版最核心的差异。

@@ -1,0 +1,19 @@
+{
+  "name": "simplellmapi",
+  "version-string": "0.1.0",
+  "description": "把多家免费 LLM 端点聚合到一个 OpenAI 兼容接口的本地网关",
+  "dependencies": [
+    "curl",
+    "asio",
+    "tomlplusplus",
+    "fmt"
+  ],
+  "features": {
+    "ui": {
+      "description": "wxWidgets 界面（SimpleLLMAPI-UI.exe）",
+      "dependencies": [
+        "wxwidgets"
+      ]
+    }
+  }
+}
