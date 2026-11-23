@@ -11,6 +11,7 @@
 | M0 | 工程骨架、构建体系、`/healthz` | 完成 |
 | M1 | 下游 HTTP 服务、上游 curl multi、SSE 断点透传、`/v1/models`、`/v1/chat/completions`、`model=auto` | 完成 |
 | M2 | 多 provider 打分路由、密钥池、rpm/rpd 配额、429/5xx/401 冷却、首 token 前自动换家 | 完成 |
+| M2.5 | 路由状态 SQLite 持久化（配额计数、冷却、密钥停用跨重启） | 完成 |
 | M3 | wxWidgets 控制台（当前 `SimpleLLMAPI-UI` 只是一个壳） | 待做 |
 | M4 | 目录热更新、托盘/自启、发布打包 | 待做 |
 
@@ -36,6 +37,8 @@
 [server]
 bind = "127.0.0.1"
 port = 8787
+# 留空就放在配置文件同目录；填 "off" 关闭持久化
+state_db = ""
 
 [[provider]]
 name     = "groq"
@@ -101,6 +104,17 @@ for chunk in stream:
 - 其它 4xx（如 400） → 客户端问题，原样透传不重试；`auto` 模式下除外（换家，最多 4 次）
 - 已经向下游吐过内容就不再回退，只收尾
 
+## 状态持久化
+
+路由状态存在 `simplellmapi-state.db`（SQLite，单表单行，WAL 模式）：
+
+- 存什么：每个 key 的 rpm/rpd 计数、窗口剩余时间、冷却剩余、失败/成功计数、EWMA 延迟、是否停用
+- 怎么写：内存里标脏，io 线程上 1 秒一次批量落盘，退出前再补一次；没有变化就不写
+- 怎么恢复：库里存的是"剩余时间"而不是绝对时间戳，所以系统时间被 NTP 调整也不会算错
+- 密钥只存 FNV-1a 指纹，不存明文
+- 库打不开、被占用、写失败都只记一条 WARN，自动降级为纯内存，不影响转发
+- 配置换成另一把 key 后，旧记录匹配不上就自然失效，不会串到新 key 上
+
 ## 命令行
 
 ```
@@ -113,11 +127,11 @@ SimpleLLMAPI --version
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M2）
+## 已知限制（M2.5）
 
 - 下游请求体不支持 `Transfer-Encoding: chunked`，返回 501（主流 SDK 都用 `Content-Length`）
 - 下游连接不复用，响应后关闭（SSE 本来也是长连接）
-- 路由状态全在内存，重启后配额计数、冷却、密钥停用标记全部清零
+- 持久化只覆盖路由状态，不存请求日志和响应内容
 - 只做了 rpm/rpd，没有 TPM（tokens/分钟）
 - 不支持 HTTP 代理配置
 - 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟

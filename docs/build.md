@@ -45,7 +45,7 @@ cmake --build --preset vs2019-x64-release
 
 产物：`build\vs2019-x64-release\bin\SimpleLLMAPI.exe`
 
-首次构建会编译 `curl` / `asio` / `fmt` / `tomlplusplus`，约 5–10 分钟。
+首次构建会编译 `curl` / `asio` / `fmt` / `tomlplusplus` / `sqlite3`，约 5–10 分钟。
 
 ### 构建含界面
 
@@ -67,7 +67,7 @@ cmake --install build\vs2019-x64-release --prefix dist\SimpleLLMAPI-x64
 ## Linux：FetchContent
 
 ```bash
-sudo apt install build-essential cmake libcurl4-openssl-dev
+sudo apt install build-essential cmake libcurl4-openssl-dev libsqlite3-dev
 
 cmake --preset linux-release
 cmake --build --preset linux-release -j8
@@ -75,7 +75,7 @@ cmake --build --preset linux-release -j8
 
 产物：`build/linux-release/bin/SimpleLLMAPI`
 
-依赖（Asio / toml++ / fmt）由 `FetchContent` 从 GitHub 拉取，都是 header-only，只下载不编译。无网络环境请改用 vcpkg 或手工放置头文件。
+依赖（Asio / toml++ / fmt）由 `FetchContent` 从 GitHub 拉取，都是 header-only，只下载不编译。SQLite 用系统的 `libsqlite3-dev`（CMake 内置 `FindSQLite3`），Windows 上由 vcpkg 的 `sqlite3` port 提供同一个 `SQLite::SQLite3` target。
 
 ## 关键编译约定
 
