@@ -18,6 +18,9 @@ public:
     /// 一次性返回应答并关闭连接。
     void send_json(int status, std::string body);
 
+    /// 同上，但自定 Content-Type（给 /api/stats?format=tsv 这类纯文本用）。
+    void send_raw(int status, std::string_view content_type, std::string body);
+
     /// 开始 chunked 流式应答。之后用 write_chunk 逐块写。
     void begin_chunked(int status, std::string_view content_type);
     void write_chunk(std::string_view data);

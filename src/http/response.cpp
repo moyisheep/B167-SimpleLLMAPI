@@ -37,18 +37,22 @@ Response::Response(asio::ip::tcp::socket socket) : socket_(std::move(socket)) {
 }
 
 void Response::send_json(int status, std::string body) {
+    send_raw(status, "application/json; charset=utf-8", std::move(body));
+}
+
+void Response::send_raw(int status, std::string_view content_type, std::string body) {
     if (closed_ || headers_sent_) return;
     headers_sent_ = true;
     chunked_      = false;
 
     std::string payload = fmt::format(
         "HTTP/1.1 {} {}\r\n"
-        "Content-Type: application/json; charset=utf-8\r\n"
+        "Content-Type: {}\r\n"
         "Content-Length: {}\r\n"
         "Connection: close\r\n"
         "Server: SimpleLLMAPI\r\n"
         "\r\n",
-        status, reason_of(status), body.size());
+        status, reason_of(status), content_type, body.size());
     payload += body;
     enqueue(std::move(payload), true);
 }
