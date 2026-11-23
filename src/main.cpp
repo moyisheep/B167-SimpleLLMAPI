@@ -117,10 +117,13 @@ int main(int argc, char** argv) {
         std::printf("监听地址：%s:%d\n", config.server.bind.c_str(), config.server.port);
         std::printf("provider 数量：%zu\n", config.providers.size());
         for (const auto& provider : config.providers) {
-            std::printf("  - %-12s -> %s  (%zu 个模型, 密钥 %s)\n",
+            std::printf("  - %-12s -> %s  (%zu 个模型, 密钥 %zu 个, 权重 %.2f, 优先级 %d",
                         provider.name.c_str(), provider.base_url.c_str(),
-                        provider.models.size(),
-                        provider.api_key.empty() ? "缺失" : "已配置");
+                        provider.models.size(), provider.api_keys.size(),
+                        provider.weight, provider.priority);
+            if (provider.rpm > 0) std::printf(", rpm %d", provider.rpm);
+            if (provider.rpd > 0) std::printf(", rpd %d", provider.rpd);
+            std::printf(")\n");
         }
         return 0;
     }

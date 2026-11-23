@@ -2,13 +2,15 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <chrono>
 #include <string>
+#include <utility>
 
 #include "common/json.h"
 #include "common/log.h"
 #include "http/response.h"
 #include "proxy/upstream.h"
-#include "route/router.h"
 
 #ifndef SIMPLELLMAPI_VERSION
 #define SIMPLELLMAPI_VERSION "0.1.0"
@@ -16,6 +18,12 @@
 
 namespace slapi {
 namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr std::size_t kMaxErrorBody = 256 * 1024;
+/// auto 模式下最多试几家：4xx 也换家，但必须封顶，否则一轮请求可能串遍所有 provider。
+constexpr int kMaxAutoAttempts = 4;
 
 std::string error_json(std::string_view message, std::string_view type) {
     return fmt::format(R"({{"error":{{"message":"{}","type":"{}"}}}})",
@@ -30,10 +38,222 @@ std::string proxy_error(std::string_view message) {
     return error_json(message, "proxy_error");
 }
 
+/// 值得换下一家重试的状态；其余 4xx 是客户端问题，换谁都没用。
+bool retryable_status(int status) {
+    if (status == 0) return true;
+    if (status == 401 || status == 403 || status == 408 || status == 429) return true;
+    return status >= 500;
+}
+
+/// 一次 chat 请求的完整生命周期：按顺序尝试候选上游，首个 token 之前失败就换下一家。
+class ChatDispatch : public std::enable_shared_from_this<ChatDispatch> {
+public:
+    ChatDispatch(std::shared_ptr<UpstreamEngine> upstream,
+                 Router& router,
+                 std::vector<Candidate> candidates,
+                 std::string body,
+                 std::string requested_model,
+                 bool auto_mode,
+                 std::shared_ptr<Response> response)
+        : upstream_(std::move(upstream)),
+          router_(router),
+          candidates_(std::move(candidates)),
+          body_(std::move(body)),
+          requested_model_(std::move(requested_model)),
+          auto_mode_(auto_mode),
+          response_(std::move(response)) {}
+
+    void start() { try_next(); }
+
+private:
+    void try_next() {
+        if (response_->closed()) return;
+
+        const bool exhausted = index_ >= candidates_.size() ||
+                               (auto_mode_ && attempts_ >= kMaxAutoAttempts);
+
+        if (exhausted) {
+            if (!committed_) {
+                LOG_WARN("候选上游耗尽，共尝试 {} 次", attempts_);
+                if (last_error_status_ != 0) {
+                    // 手上已有上游的真实错误，比笼统的 502 更有用。
+                    response_->send_json(last_error_status_, last_error_body_);
+                } else {
+                    response_->send_json(502, proxy_error("所有候选上游都不可用"));
+                }
+            } else {
+                // 已经向下游输出过内容，只能收尾。
+                response_->end_chunked();
+            }
+            return;
+        }
+
+        current_         = candidates_[index_++];
+        const int seq    = ++seq_;
+        ++attempts_;
+
+        committed_     = false;
+        pending_error_ = false;
+        pending_status_ = 0;
+        pending_ct_.clear();
+        error_buffer_.clear();
+        buffer_truncated_ = false;
+        started_       = Clock::now();
+
+        router_.note_quota_consumed(current_);
+
+        std::string body = body_;
+        if (current_.model != requested_model_) {
+            json_replace_top_string(body, "model", current_.model);
+        }
+
+        UpstreamRequest request;
+        request.url  = current_.base_url + "/chat/completions";
+        request.body = std::move(body);
+
+        request.headers.emplace_back("Content-Type", "application/json");
+        request.headers.emplace_back("Accept", "text/event-stream");
+        // 明确要求不压缩：SSE 一旦被 gzip 包住，中间层就会缓冲，首字延迟明显变差。
+        request.headers.emplace_back("Accept-Encoding", "identity");
+        if (!current_.api_key.empty()) {
+            request.headers.emplace_back("Authorization", "Bearer " + current_.api_key);
+        }
+
+        LOG_DEBUG("尝试 {}/{} {} model={}", attempts_, candidates_.size(),
+                  current_.provider_name, current_.model);
+
+        // 回调必须强引用分发器本身：start() 返回后没有别人持有它，
+        // 弱引用会在第一个回调到来前就失效。回调链走完自然释放。
+        std::shared_ptr<ChatDispatch> self_ref = shared_from_this();
+        auto callbacks = std::make_shared<UpstreamCallbacks>();
+
+        callbacks->on_begin = [self_ref, seq](int status, std::string content_type) {
+            if (seq != self_ref->seq_) return;
+
+            if (status >= 200 && status < 300) {
+                self_ref->commit_stream(status, std::move(content_type));
+            } else {
+                // 错误响应：先不提交下游，攒下正文再决定重试还是原样返回。
+                self_ref->pending_error_  = true;
+                self_ref->pending_status_ = status;
+                self_ref->pending_ct_     = std::move(content_type);
+            }
+        };
+
+        callbacks->on_chunk = [self_ref, seq](std::string chunk) {
+            if (seq != self_ref->seq_) return;
+
+            if (self_ref->committed_) {
+                self_ref->response_->write_chunk(chunk);
+            } else if (self_ref->pending_error_) {
+                if (self_ref->error_buffer_.size() + chunk.size() <= kMaxErrorBody) {
+                    self_ref->error_buffer_ += chunk;
+                } else {
+                    self_ref->buffer_truncated_ = true;
+                }
+            }
+        };
+
+        callbacks->on_end = [self_ref, seq](bool curl_ok, int status, std::string error) {
+            if (seq != self_ref->seq_) return;
+            self_ref->on_attempt_end(curl_ok, status, std::move(error));
+        };
+
+        upstream_->submit(std::move(request), std::move(callbacks));
+    }
+
+    void commit_stream(int status, std::string content_type) {
+        if (response_->closed()) return;
+        committed_ = true;
+        if (content_type.empty()) content_type = "text/event-stream; charset=utf-8";
+        response_->begin_chunked(status, content_type);
+    }
+
+    void on_attempt_end(bool curl_ok, int status, std::string error) {
+        if (response_->closed()) return;
+
+        if (committed_) {
+            if (curl_ok) {
+                note_success();
+            } else {
+                router_.note_failure(current_, 0, true);
+                LOG_WARN("{} 流式传输中断：{}", current_.provider_name, error);
+            }
+            response_->end_chunked();
+            return;
+        }
+
+        if (!curl_ok) {
+            router_.note_failure(current_, 0, true);
+            LOG_WARN("{} 连接失败：{}，换下一家", current_.provider_name, error);
+            try_next();
+            return;
+        }
+
+        if (pending_error_) {
+            const int effective = pending_status_ > 0 ? pending_status_ : status;
+
+            if (retryable_status(effective)) {
+                router_.note_failure(current_, effective, false);
+                LOG_WARN("{} 返回 HTTP {}，换下一家", current_.provider_name, effective);
+                try_next();
+                return;
+            }
+
+            if (auto_mode_) {
+                // auto 模式下客户端没指定模型，"这家不认"很可能是 provider 差异而非请求本身有问题，
+                // 记下错误继续找下一家；次数由 kMaxAutoAttempts 封顶。
+                router_.note_failure(current_, effective, false);
+                last_error_status_ = effective;
+                last_error_body_   = error_buffer_;
+                LOG_WARN("auto: {} 返回 HTTP {}，换下一家", current_.provider_name, effective);
+                try_next();
+                return;
+            }
+
+            // 指定了模型的客户端错误，原样透传，换谁都没意义。
+            response_->send_json(effective, error_buffer_);
+            return;
+        }
+
+        // 上游 2xx 但没有任何正文（例如 204）。
+        note_success();
+        response_->send_json(status > 0 ? status : 200, "");
+    }
+
+    void note_success() {
+        const auto ttfb = std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now() - started_);
+        router_.note_success(current_, ttfb);
+    }
+
+    std::shared_ptr<UpstreamEngine> upstream_;
+    Router&                         router_;
+    std::vector<Candidate>          candidates_;
+    std::size_t                     index_ = 0;
+    int                             seq_   = 0;
+    int                             attempts_ = 0;
+
+    Candidate           current_;
+    bool                committed_        = false;
+    bool                pending_error_    = false;
+    int                 pending_status_   = 0;
+    bool                buffer_truncated_ = false;
+    std::string         pending_ct_;
+    std::string         error_buffer_;
+    int                 last_error_status_ = 0;
+    std::string         last_error_body_;
+    std::string         body_;
+    std::string         requested_model_;
+    bool                auto_mode_        = false;
+    std::shared_ptr<Response> response_;
+    Clock::time_point   started_{};
+};
+
 } // namespace
 
 Agent::Agent(asio::io_context& io, AppConfig config)
-    : io_(io), config_(std::move(config)) {
+    : io_(io), config_(std::move(config)), router_(std::make_unique<Router>(config_)) {
     upstream_ = std::make_shared<UpstreamEngine>(io_);
     upstream_->start();
 }
@@ -112,71 +332,35 @@ void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> re
         return;
     }
 
-    Route route;
-    std::string route_error;
-    if (!resolve_route(config_, requested_model, route, route_error)) {
-        response->send_json(400, bad_request(route_error));
-        return;
-    }
-    if (!route.provider) {
-        response->send_json(500, proxy_error("路由结果为空"));
-        return;
-    }
-
-    // 客户端可以写 "auto"，真正发给上游时换成具体模型名。
-    std::string body = request.body;
-    if (requested_model != route.upstream_model) {
-        if (!json_replace_top_string(body, "model", route.upstream_model)) {
-            response->send_json(400, bad_request("无法改写请求体里的 model 字段"));
-            return;
-        }
-    }
-
-    UpstreamRequest upstream_request;
-    upstream_request.url  = route.provider->base_url + "/chat/completions";
-    upstream_request.body = std::move(body);
-
-    upstream_request.headers.emplace_back("Content-Type", "application/json");
-    upstream_request.headers.emplace_back("Accept", "text/event-stream");
-    // 明确要求不压缩：SSE 一旦被 gzip 包住，中间层就会缓冲，首字延迟明显变差。
-    upstream_request.headers.emplace_back("Accept-Encoding", "identity");
-    if (!route.provider->api_key.empty()) {
-        upstream_request.headers.emplace_back(
-            "Authorization", "Bearer " + route.provider->api_key);
-    }
-
-    auto callbacks = std::make_shared<UpstreamCallbacks>();
-
-    callbacks->on_begin = [response](int status, std::string content_type) {
-        if (response->closed()) return;
-        response->begin_chunked(status, content_type);
-    };
-
-    callbacks->on_chunk = [response](std::string chunk) {
-        if (response->closed()) return;
-        response->write_chunk(chunk);
-    };
-
-    callbacks->on_end = [response](bool curl_ok, int status, std::string error) {
-        if (response->closed()) return;
-
-        if (!response->headers_sent()) {
-            if (!curl_ok) {
-                response->send_json(502, proxy_error(error.empty() ? "上游请求失败" : error));
+    std::vector<Candidate> candidates = router_->candidates_for(requested_model);
+    if (candidates.empty()) {
+        const bool is_auto = requested_model.empty() || requested_model == "auto";
+        if (!is_auto) {
+            // 区分"没这家模型"和"有但都在冷却/超配额"，前者是客户端拼错了。
+            bool known = false;
+            for (const ProviderConfig& provider : config_.providers) {
+                if (std::find(provider.models.begin(), provider.models.end(), requested_model) !=
+                    provider.models.end()) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                response->send_json(400, bad_request(fmt::format("未知模型：{}", requested_model)));
                 return;
             }
-            // 上游返回了空体（204 / 极少见的空响应）。
-            response->send_json(status > 0 ? status : 200, "");
-            return;
         }
-        response->end_chunked();
-    };
+        response->send_json(
+            503,
+            proxy_error(fmt::format("当前没有可用上游：{}（全部在冷却或配额耗尽）",
+                                    is_auto ? "auto" : requested_model)));
+        return;
+    }
 
-    LOG_DEBUG("转发 {} model={} -> {}", request.path(),
-              requested_model, route.upstream_model);
-    LOG_DEBUG("上游 {}", upstream_request.url);
-
-    upstream_->submit(std::move(upstream_request), std::move(callbacks));
+    auto dispatcher = std::make_shared<ChatDispatch>(
+        upstream_, *router_, std::move(candidates), request.body, requested_model,
+        requested_model.empty() || requested_model == "auto", std::move(response));
+    dispatcher->start();
 }
 
 } // namespace slapi

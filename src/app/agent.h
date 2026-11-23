@@ -6,13 +6,14 @@
 
 #include "config/config.h"
 #include "http/request.h"
+#include "route/router.h"
 
 namespace slapi {
 
 class Response;
 class UpstreamEngine;
 
-/// 把下游 HTTP 请求翻译成上游请求，并把上游流式数据原样推回下游。
+/// 把下游 HTTP 请求翻译成上游请求，并在多个候选上游之间做自动切换。
 class Agent {
 public:
     Agent(asio::io_context& io, AppConfig config);
@@ -29,9 +30,10 @@ private:
     void handle_models(std::shared_ptr<Response> response);
     void handle_chat(const HttpRequest& request, std::shared_ptr<Response> response);
 
-    asio::io_context&                 io_;
-    AppConfig                         config_;
-    std::shared_ptr<UpstreamEngine>   upstream_;
+    asio::io_context&               io_;
+    AppConfig                       config_;
+    std::unique_ptr<Router>         router_;
+    std::shared_ptr<UpstreamEngine> upstream_;
 };
 
 } // namespace slapi
