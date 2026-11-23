@@ -23,6 +23,9 @@ struct ServerConfig {
     bool discover_models = false;
     /// 自动刷新间隔，秒。最小值 30。
     int discover_interval = 600;
+    /// 所有上游默认走的 HTTP 代理，例如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080。
+    /// 空表示直连。provider 里可以单独覆盖或写 "off" 绕过。
+    std::string proxy;
 };
 
 struct ProviderConfig {
@@ -44,6 +47,9 @@ struct ProviderConfig {
     int    rpd = 0;
     /// 每分钟 token 上限（按密钥计），0 表示不限。
     int    tpm = 0;
+    /// 这一家单独用的代理。空 = 继承 server.proxy；
+    /// "off"/"none"/"direct" = 这家直连，绕过全局代理。
+    std::string proxy;
 };
 
 struct AppConfig {
@@ -60,5 +66,8 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
 
 /// api_key 为空时，尝试用环境变量 SIMPLELLMAPI_<PROVIDER>_KEY 补上。
 void resolve_api_key_from_env(ProviderConfig& provider);
+
+/// 算出某个 provider 实际用的代理：provider 留空继承 server，写 off/none/direct 表示直连。
+std::string effective_proxy(const ServerConfig& server, const ProviderConfig& provider);
 
 } // namespace slapi

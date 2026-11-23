@@ -117,6 +117,9 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
         out.server.discover_interval = 30;
     }
 
+    // 上游代理：可写 http://host:port、socks5h://host:port，带账号就写进 URL。
+    out.server.proxy = root["server"]["proxy"].value_or(std::string{});
+
     if (const toml::array* providers = root["provider"].as_array()) {
         for (const toml::node& node : *providers) {
             const toml::table* table = node.as_table();
@@ -133,6 +136,7 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
             p.rpm      = static_cast<int>((*table)["rpm"].value_or(std::int64_t{0}));
             p.rpd      = static_cast<int>((*table)["rpd"].value_or(std::int64_t{0}));
             p.tpm      = static_cast<int>((*table)["tpm"].value_or(std::int64_t{0}));
+            p.proxy    = (*table)["proxy"].value_or(std::string{});
 
             if (const toml::node* keys = table->get("api_keys")) {
                 if (const toml::array* arr = keys->as_array()) {
@@ -164,6 +168,14 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
     }
 
     return true;
+}
+
+std::string effective_proxy(const ServerConfig& server, const ProviderConfig& provider) {
+    if (provider.proxy.empty()) return server.proxy;
+    if (provider.proxy == "off" || provider.proxy == "none" || provider.proxy == "direct") {
+        return {};
+    }
+    return provider.proxy;
 }
 
 } // namespace slapi
