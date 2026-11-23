@@ -15,6 +15,11 @@ max_body_bytes   = 16777216
 # 留空 = 与配置文件同目录的 simplellmapi-state.db；填 "off" 关闭持久化。
 state_db         = ""
 
+# 下游鉴权：留空 = 不校验（只绑回环时够用）。
+# 填了就要求除 /healthz 外的所有请求带 Authorization: Bearer <token> 或 x-api-key。
+# 留空时也会读环境变量 SIMPLELLMAPI_TOKEN，方便开机脚本注入而不落文件。
+api_token        = ""
+
 # ---------------------------------------------------------------------------
 # 每个 [[provider]] 是一路上游。新增一家只要加一段，不用改代码。
 #

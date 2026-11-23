@@ -14,6 +14,10 @@ struct ServerConfig {
     std::size_t max_body   = 16 * 1024 * 1024;
     /// 路由状态库（SQLite）。空值表示不持久化，由 load_config 填默认路径。
     std::string state_db;
+    /// 下游鉴权 token。为空表示不校验（默认，只绑回环时够用）。
+    /// 在校验开启时，除 /healthz 之外的路径都必须带 `Authorization: Bearer <token>`
+    /// 或 `x-api-key`；配了 SIMPLELLMAPI_TOKEN 环境变量时，配置留空即自动取它。
+    std::string api_token;
 };
 
 struct ProviderConfig {

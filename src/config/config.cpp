@@ -100,8 +100,15 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
         out.server.state_db = (parent / "simplellmapi-state.db").string();
     }
 
-    if (const toml::array* providers = root["provider"].as_array()) {
-        for (const toml::node& node : *providers) {
+    // 下游鉴权：配置里写了就用它，否则看环境变量（方便开机脚本里注入，不落到文件）。
+    out.server.api_token = root["server"]["api_token"].value_or(std::string{});
+    if (out.server.api_token.empty()) {
+        if (const char* env = std::getenv("SIMPLELLMAPI_TOKEN"); env && *env) {
+            out.server.api_token = env;
+        }
+    }
+
+    if (const toml::array* providers = root["provider"].as_array()) {        for (const toml::node& node : *providers) {
             const toml::table* table = node.as_table();
             if (!table) continue;
 
