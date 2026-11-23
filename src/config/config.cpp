@@ -3,6 +3,7 @@
 #include <toml++/toml.hpp>
 
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 
 #include "common/log.h"
@@ -46,10 +47,16 @@ std::filesystem::path default_config_path() {
 }
 
 void resolve_api_key_from_env(ProviderConfig& provider) {
-    if (!provider.api_key.empty()) return;
+    if (!provider.api_keys.empty()) return;
+
+    if (!provider.api_key.empty()) {
+        provider.api_keys.push_back(provider.api_key);
+        return;
+    }
+
     const std::string var = "SIMPLELLMAPI_" + upper_snake(provider.name) + "_KEY";
     if (const char* value = std::getenv(var.c_str()); value && *value) {
-        provider.api_key = value;
+        provider.api_keys.push_back(value);
         LOG_DEBUG("provider '{}' 的密钥来自环境变量 {}", provider.name, var);
     }
 }
@@ -89,9 +96,25 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
             if (!table) continue;
 
             ProviderConfig p;
-            p.name     = table->get("name")->value_or(std::string{});
-            p.base_url = table->get("base_url")->value_or(std::string{});
-            p.api_key  = table->get("api_key")->value_or(std::string{});
+            // 用 operator[] 取 node_view：键不存在时是空视图，value_or 给默认值，
+            // 比 get()->value_or() 少一个空指针解引用的坑。
+            p.name     = (*table)["name"].value_or(std::string{});
+            p.base_url = (*table)["base_url"].value_or(std::string{});
+            p.api_key  = (*table)["api_key"].value_or(std::string{});
+            p.weight   = (*table)["weight"].value_or(1.0);
+            p.priority = static_cast<int>((*table)["priority"].value_or(std::int64_t{1}));
+            p.rpm      = static_cast<int>((*table)["rpm"].value_or(std::int64_t{0}));
+            p.rpd      = static_cast<int>((*table)["rpd"].value_or(std::int64_t{0}));
+
+            if (const toml::node* keys = table->get("api_keys")) {
+                if (const toml::array* arr = keys->as_array()) {
+                    for (const toml::node& k : *arr) {
+                        if (auto v = k.value<std::string>(); v && !v->empty()) {
+                            p.api_keys.push_back(*v);
+                        }
+                    }
+                }
+            }
 
             if (const toml::node* models = table->get("models")) {
                 if (const toml::array* arr = models->as_array()) {

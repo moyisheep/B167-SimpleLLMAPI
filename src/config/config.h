@@ -17,8 +17,20 @@ struct ServerConfig {
 struct ProviderConfig {
     std::string              name;
     std::string              base_url;
+    /// 单密钥写法，会并入 api_keys。
     std::string              api_key;
+    /// 密钥池，多个密钥在同一个 provider 内轮换。
+    std::vector<std::string> api_keys;
     std::vector<std::string> models;
+
+    /// 路由打分时的权重，越大越优先。
+    double weight = 1.0;
+    /// 数值越小越优先（同分时的次序参考）。
+    int    priority = 1;
+    /// 每分钟请求上限，0 表示不限。
+    int    rpm = 0;
+    /// 每天请求上限，0 表示不限。
+    int    rpd = 0;
 };
 
 struct AppConfig {
