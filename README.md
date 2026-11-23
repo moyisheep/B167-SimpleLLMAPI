@@ -18,7 +18,8 @@
 | M3.7 | 下游背压（暂停上游）、客户端断开取消上游、上游卡死检测、批量写 | 完成 |
 | M3.8 | 本机入口鉴权：`server.api_token`，Bearer / `x-api-key`，恒定时间比较 | 完成 |
 | M3.9 | 配置热重载：文件变了就地换 provider/配额/token，状态不丢 | 完成 |
-| M4 | 模型目录热更新、托盘/自启、注册系统服务 | 待做 |
+| M4 | 模型目录自动发现 | 完成 |
+| M4 | 托盘/自启、注册系统服务 | 待做 |
 
 ## 两个可执行文件
 
@@ -69,7 +70,7 @@ SimpleLLMAPI.exe serve      # 默认就是 serve
 ```
 
 ```
-INFO  SimpleLLMAPI 0.4.3 已启动
+INFO  SimpleLLMAPI 0.4.4 已启动
 INFO  API   : http://127.0.0.1:8787/v1
 INFO  鉴权  : 已启用（Bearer / x-api-key）      # 未配 api_token 时这行不出现
 INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
@@ -140,6 +141,24 @@ curl -H "x-api-key: sk-xxx"              http://127.0.0.1:8787/v1/models
 失败返回 401 `{"error":{"message":...,"type":"invalid_api_key"}}`。
 控制台要显示状态，启动时也带上同一个 token：`SimpleLLMAPI-UI.exe --token sk-xxx`；
 没带就只会显示"需要 token"。
+
+## 模型目录自动发现
+
+免费端点的模型清单换得比配置快。开这个开关，进程会定时 `GET {base_url}/models`
+（带 provider 的密钥），把上游有、配置里没写的模型并进路由表：
+
+```toml
+[server]
+discover_models   = true
+discover_interval = 600    # 秒，最小 30
+```
+
+- 启动后 5 秒先跑一轮，之后按间隔重复；拉取在单独线程里做，不占转发线程
+- **只做并集**：配置里手写的模型不会被删（有的上游 /models 漏报别名），
+  上游下线的模型也不移除，真路由到它时按上游错误照常处理
+- 每家单独拉，某家 401/超时只打一条 WARN，不影响其它 provider，也不影响转发
+- 发现到新模型会原子换一次路由表，配额/冷却照 M3.9 的方式接续过去
+- 失败重试就是下一轮，不做额外退避——目录拉取是低频操作，失败了也无害
 
 ## 配置热重载
 
@@ -231,7 +250,7 @@ SimpleLLMAPI-UI [--port <n>] [--token <token>]
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M3.9）
+## 已知限制（M4）
 
 - 流式响应结束即关连接（客户端无法判断 SSE 何时结束），普通 JSON 响应可复用连接
 - 持久化只覆盖路由状态，不存请求日志和响应内容
