@@ -20,6 +20,7 @@
 | M3.9 | 配置热重载：文件变了就地换 provider/配额/token，状态不丢 | 完成 |
 | M4 | 模型目录自动发现 | 完成 |
 | M4 | 开机自启/服务定义：Linux systemd user unit 完成，Windows 计划任务提示 | 部分完成 |
+| M4.5 | 上游 HTTP/SOCKS 代理，可按 provider 覆盖或绕过 | 完成 |
 | M4 | 托盘图标、Windows SCM 服务 | 待做（需要 Windows 侧编译验证） |
 
 ## 两个可执行文件
@@ -71,7 +72,7 @@ SimpleLLMAPI.exe serve      # 默认就是 serve
 ```
 
 ```
-INFO  SimpleLLMAPI 0.4.5 已启动
+INFO  SimpleLLMAPI 0.4.6 已启动
 INFO  API   : http://127.0.0.1:8787/v1
 INFO  鉴权  : 已启用（Bearer / x-api-key）      # 未配 api_token 时这行不出现
 INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
@@ -182,6 +183,33 @@ Linux 下也可以 `kill -HUP <pid>` 立刻触发（比等轮询快一点）。
 - 已经在飞的请求按旧配置跑完，它的 token 结算落在旧路由器上（那一小段用量不计入新计数）
 
 进程内换的是 `shared_ptr`，正在处理的请求持着旧的配置和路由器，所以重载不会让任何请求悬空。
+
+## 上游代理
+
+免费端点经常在某些网络下直连不通，或者你想把所有上游流量统一收口到一个本地代理：
+
+```toml
+[server]
+proxy = "http://127.0.0.1:7897"     # 或 socks5h://127.0.0.1:1080
+```
+
+- 支持 `http://`、`https://`（代理本身走 TLS）、`socks5://`、`socks5h://`；
+  需要认证就写进 URL：`http://user:pass@127.0.0.1:7897`
+- `socks5h` 让代理做域名解析，`socks5` 是本地解析——需要"远程 DNS"时用前者
+- 按 provider 覆盖：
+
+```toml
+[[provider]]
+name = "cerebras"
+proxy = "socks5h://127.0.0.1:1080"   # 单独走另一个
+# 或者
+proxy = "off"                         # 这家直连，绕过全局代理（off/none/direct 都可以）
+```
+
+- 代理影响**所有出站**：chat 转发、模型目录自动发现
+- 代理改了热重载立即生效（候选在每次请求时按当前配置算代理）
+- 代理连不上时该次请求按传输错误处理：先按规则换下一家，全都失败就返回 502
+  ——不会偷偷退回直连，免得你以为流量走了代理其实裸奔
 
 ## TPM 限流
 
@@ -296,8 +324,8 @@ schtasks /create /tn "SimpleLLMAPI" /tr "\"C:\path\SimpleLLMAPI.exe\" serve --co
 - TPM 的 prompt 估算把 JSON 结构也算进去了，短消息偏高（靠事后结算回正）；
   流式没有 usage 时按字节折算，与真实用量有偏差
 - 背压按"下游待写字节"判断，单个超大响应不读时会一直暂停到客户端恢复或超时
-- 不支持 HTTP 代理配置
 - 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟
+- 代理只决定"怎么出去"，不缓存、不改写请求；代理挂了就是连接失败（502），不会自动绕过
 - 鉴权是"单 token 全放行"，没有多用户、权限分级和撤销列表
 - 热重载不换 `bind`/`port`/`state_db`；在飞请求的 token 结算落在旧路由器上
 - 自动发现的模型只加不减；某家 `/models` 不可用时不会自动下线它的模型

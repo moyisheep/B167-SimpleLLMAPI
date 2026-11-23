@@ -242,3 +242,18 @@ Linux 上用临时 `HOME`（不污染真实目录）跑一遍：
 | `--uninstall-service` | 文件被删掉，并打印 `systemctl --user disable --now` |
 | 配置路径不存在 | 仍然能生成 unit（安装不该依赖配置合法） |
 | Windows | 不生成文件，打印 `schtasks /create ... /sc onlogon` 命令 |
+
+## 上游代理自测（M4.5）
+
+需要一个小代理：普通 HTTP 正向代理（转发绝对 URI，加 `Connection: close`），
+把每条转发的请求写进日志，就能看出流量有没有真的经过代理。
+
+| 场景 | 期望 |
+|---|---|
+| `proxy = "http://127.0.0.1:9928"` + chat | 200，代理日志出现 `POST .../chat/completions` |
+| 同一配置 + 模型目录发现 | 代理日志出现 `GET .../models` |
+| 某 provider 写 `proxy = "off"` | 这家请求 200，但代理日志里没有它的记录 |
+| 流式经代理 | delta 正常逐块到达，不整段缓冲 |
+| 代理指向没人监听的端口 | 该次请求按传输错误换家，全失败返回 502 |
+| 热重载改 proxy | 下一次请求立刻按新代理出去（无需重启） |
+| `doctor` | 打印 `上游代理：...`，并统计有几家直连 |
