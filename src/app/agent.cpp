@@ -253,15 +253,71 @@ private:
 } // namespace
 
 Agent::Agent(asio::io_context& io, AppConfig config)
-    : io_(io), config_(std::move(config)), router_(std::make_unique<Router>(config_)) {
+    : io_(io), config_(std::move(config)), router_(std::make_unique<Router>(config_)),
+      flush_timer_(io_) {
     upstream_ = std::make_shared<UpstreamEngine>(io_);
     upstream_->start();
+
+    if (config_.server.state_db.empty()) {
+        LOG_INFO("未配置状态库，路由状态只保存在内存");
+        return;
+    }
+
+    std::string err;
+    if (!store_.open(config_.server.state_db, err)) {
+        LOG_WARN("状态库打开失败，降级为纯内存：{}", err);
+        return;
+    }
+
+    std::string payload;
+    std::string load_err;
+    if (store_.load(payload, load_err)) {
+        const std::size_t restored = router_->restore_state(payload);
+        LOG_INFO("状态库已恢复 {} 条密钥记录（{}）", restored, config_.server.state_db);
+    } else if (!load_err.empty()) {
+        LOG_WARN("状态库读取失败：{}", load_err);
+    }
+
+    router_->clear_dirty();
+    persist_enabled_ = true;
+    schedule_flush();
 }
 
 Agent::~Agent() { shutdown(); }
 
 void Agent::shutdown() {
+    if (shut_down_) return;
+    shut_down_ = true;
+
+    flush_timer_.cancel();
+
+    // 退出前最后写一次，否则关得太快会丢掉最后一秒的变化。
+    flush_state();
+    store_.close();
+
     if (upstream_) upstream_->stop();
+}
+
+void Agent::schedule_flush() {
+    if (!persist_enabled_ || shut_down_) return;
+
+    flush_timer_.expires_after(std::chrono::seconds(1));
+    flush_timer_.async_wait([this](const asio::error_code& ec) {
+        if (ec) return;   // 被 cancel
+        flush_state();
+        schedule_flush();
+    });
+}
+
+void Agent::flush_state() {
+    if (!persist_enabled_ || !router_->dirty()) return;
+
+    std::string err;
+    if (!store_.save(router_->serialize_state(), err)) {
+        LOG_WARN("状态落盘失败：{}", err);
+        return;
+    }
+    router_->clear_dirty();
 }
 
 void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> response) {

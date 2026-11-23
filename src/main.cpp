@@ -115,6 +115,9 @@ int main(int argc, char** argv) {
     if (command == "doctor") {
         std::printf("配置文件：%s\n", path.string().c_str());
         std::printf("监听地址：%s:%d\n", config.server.bind.c_str(), config.server.port);
+        std::printf("状态库：%s\n",
+                    config.server.state_db.empty() ? "（关闭，仅内存）"
+                                                   : config.server.state_db.c_str());
         std::printf("provider 数量：%zu\n", config.providers.size());
         for (const auto& provider : config.providers) {
             std::printf("  - %-12s -> %s  (%zu 个模型, 密钥 %zu 个, 权重 %.2f, 优先级 %d",

@@ -7,6 +7,7 @@
 #include "config/config.h"
 #include "http/request.h"
 #include "route/router.h"
+#include "store/store.h"
 
 namespace slapi {
 
@@ -30,10 +31,17 @@ private:
     void handle_models(std::shared_ptr<Response> response);
     void handle_chat(const HttpRequest& request, std::shared_ptr<Response> response);
 
+    void schedule_flush();
+    void flush_state();
+
     asio::io_context&               io_;
     AppConfig                       config_;
     std::unique_ptr<Router>         router_;
     std::shared_ptr<UpstreamEngine> upstream_;
+    StateStore                      store_;
+    asio::steady_timer              flush_timer_;
+    bool                            persist_enabled_ = false;
+    bool                            shut_down_       = false;
 };
 
 } // namespace slapi

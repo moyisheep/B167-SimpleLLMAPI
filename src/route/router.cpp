@@ -1,8 +1,13 @@
 #include "route/router.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <map>
+#include <string_view>
 
 #include "common/log.h"
 
@@ -18,6 +23,39 @@ std::chrono::seconds backoff_for(int failures) {
     const int exponent = std::min(failures > 0 ? failures - 1 : 0, 6);
     const int seconds  = std::min(5 * (1 << exponent), 300);
     return std::chrono::seconds(seconds);
+}
+
+/// 密钥指纹：只用来在库里对应同一把 key，不落明文。
+std::string key_fingerprint(const std::string& key) {
+    unsigned long long hash = 1469598103934665603ULL;   // FNV-1a 64
+    for (const unsigned char c : key) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    return fmt::format("{:016x}", hash);
+}
+
+std::vector<std::string> split_tabs(std::string_view line) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t pos = line.find('\t', start);
+        if (pos == std::string_view::npos) {
+            out.emplace_back(line.substr(start));
+            return out;
+        }
+        out.emplace_back(line.substr(start, pos - start));
+        start = pos + 1;
+    }
+}
+
+std::int64_t to_i64(const std::string& text) {
+    return std::strtoll(text.c_str(), nullptr, 10);
+}
+
+std::chrono::milliseconds remaining_ms(Clock::time_point until, Clock::time_point now) {
+    if (until <= now) return std::chrono::milliseconds{0};
+    return std::chrono::duration_cast<std::chrono::milliseconds>(until - now);
 }
 
 } // namespace
@@ -172,6 +210,7 @@ void Router::note_quota_consumed(const Candidate& candidate) {
     ++key.minute_requests;
     ++key.day_requests;
     key.last_used_seq = ++seq_;
+    dirty_.store(true, std::memory_order_relaxed);
 }
 
 void Router::note_success(const Candidate& candidate, std::chrono::milliseconds ttfb) {
@@ -195,6 +234,7 @@ void Router::note_success(const Candidate& candidate, std::chrono::milliseconds 
 
     provider.consecutive_failures = 0;
     provider.cooldown_until      = Clock::time_point{};
+    dirty_.store(true, std::memory_order_relaxed);
 }
 
 void Router::note_failure(const Candidate& candidate, int status, bool transport_error) {
@@ -207,6 +247,7 @@ void Router::note_failure(const Candidate& candidate, int status, bool transport
     KeyState& key = provider.keys[candidate.key_index];
     ++key.fails;
     ++key.failures;
+    dirty_.store(true, std::memory_order_relaxed);
 
     const Clock::time_point now = Clock::now();
     const bool auth_error = (status == 401 || status == 403);
@@ -240,6 +281,120 @@ void Router::note_failure(const Candidate& candidate, int status, bool transport
     }
 
     // 4xx 客户端错误不算 provider 的锅，只记一笔，不进冷却。
+}
+
+std::string Router::serialize_state() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const Clock::time_point now = Clock::now();
+    std::string out = "v1\n";
+
+    for (const ProviderState& provider : providers_) {
+        out += fmt::format("P\t{}\t{}\t{}\n", provider.config->name,
+                           remaining_ms(provider.cooldown_until, now).count(),
+                           provider.consecutive_failures);
+
+        for (const KeyState& key : provider.keys) {
+            const auto minute_remain = remaining_ms(key.minute_start + kWindowMinute, now);
+            const auto day_remain    = remaining_ms(key.day_start + kWindowDay, now);
+
+            out += fmt::format(
+                "K\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1f}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                provider.config->name, key_fingerprint(key.key),
+                remaining_ms(key.cooldown_until, now).count(), key.failures, key.successes,
+                key.fails, key.latency_ms, key.has_latency ? 1 : 0, key.disabled ? 1 : 0,
+                key.minute_requests, minute_remain.count(), key.day_requests,
+                day_remain.count(), key.last_used_seq);
+        }
+    }
+
+    return out;
+}
+
+std::size_t Router::restore_state(std::string_view data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const std::size_t newline = data.find('\n');
+    if (newline == std::string_view::npos || data.substr(0, newline) != "v1") {
+        LOG_WARN("状态快照版本不认识，已忽略");
+        return 0;
+    }
+
+    const Clock::time_point now = Clock::now();
+
+    std::map<std::string, std::size_t> provider_index;
+    for (std::size_t i = 0; i < providers_.size(); ++i) {
+        provider_index[providers_[i].config->name] = i;
+    }
+
+    std::size_t restored = 0;
+    std::size_t pos       = newline + 1;
+
+    while (pos < data.size()) {
+        std::size_t end = data.find('\n', pos);
+        if (end == std::string_view::npos) end = data.size();
+
+        const std::vector<std::string> f = split_tabs(data.substr(pos, end - pos));
+        pos = end + 1;
+
+        if (f.size() < 4 || f[0].empty()) continue;
+
+        auto it = provider_index.find(f[1]);
+        if (it == provider_index.end()) continue;   // 配置里已删掉的 provider
+        ProviderState& provider = providers_[it->second];
+
+        if (f[0] == "P" && f.size() >= 4) {
+            const std::int64_t cd = to_i64(f[2]);
+            if (cd > 0) provider.cooldown_until = now + std::chrono::milliseconds(cd);
+            provider.consecutive_failures = static_cast<int>(to_i64(f[3]));
+            continue;
+        }
+
+        if (f[0] != "K" || f.size() < 15) continue;
+
+        KeyState* target = nullptr;
+        for (KeyState& key : provider.keys) {
+            if (key_fingerprint(key.key) == f[2]) {
+                target = &key;
+                break;
+            }
+        }
+        if (!target) continue;   // 配置里已换掉的密钥
+
+        const std::int64_t cd = to_i64(f[3]);
+        target->cooldown_until = cd > 0 ? now + std::chrono::milliseconds(cd) : Clock::time_point{};
+        target->failures       = static_cast<int>(to_i64(f[4]));
+        target->successes      = static_cast<long>(to_i64(f[5]));
+        target->fails          = static_cast<long>(to_i64(f[6]));
+        target->latency_ms     = std::strtod(f[7].c_str(), nullptr);
+        target->has_latency    = to_i64(f[8]) != 0;
+        target->disabled       = to_i64(f[9]) != 0;
+
+        const std::int64_t minute_remain = to_i64(f[11]);
+        target->minute_requests          = static_cast<int>(to_i64(f[10]));
+        if (minute_remain > 0 && minute_remain <= kWindowMinute.count() * 1000) {
+            target->minute_start =
+                now - (kWindowMinute - std::chrono::milliseconds(minute_remain));
+        } else {
+            target->minute_start = Clock::time_point{};
+        }
+
+        const std::int64_t day_remain = to_i64(f[13]);
+        target->day_requests          = static_cast<int>(to_i64(f[12]));
+        if (day_remain > 0 && day_remain <= kWindowDay.count() * 1000) {
+            target->day_start = now - (kWindowDay - std::chrono::milliseconds(day_remain));
+        } else {
+            target->day_start = Clock::time_point{};
+        }
+
+        const std::int64_t last_seq = to_i64(f[14]);
+        target->last_used_seq       = static_cast<unsigned long long>(last_seq);
+        if (target->last_used_seq > seq_) seq_ = target->last_used_seq;
+
+        ++restored;
+    }
+
+    return restored;
 }
 
 } // namespace slapi

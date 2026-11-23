@@ -1,9 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "config/config.h"
@@ -44,6 +46,17 @@ public:
     /// 失败。status 为 0 表示传输层错误。
     void note_failure(const Candidate& candidate, int status, bool transport_error);
 
+    /// 把当前状态序列化成可以直接写库的文本（TSV，无嵌套，几十行）。
+    /// 冷却与窗口都存"剩余时间"，跨重启后按当前时刻重新落位。
+    std::string serialize_state() const;
+
+    /// 从 serialize_state 的输出恢复。返回恢复了多少条密钥记录。
+    std::size_t restore_state(std::string_view data);
+
+    /// 有状态变化、还没落盘。
+    bool dirty() const { return dirty_.load(std::memory_order_relaxed); }
+    void clear_dirty() { dirty_.store(false, std::memory_order_relaxed); }
+
 private:
     struct KeyState {
         std::string key;
@@ -78,6 +91,7 @@ private:
     std::vector<ProviderState> providers_;
     unsigned long long         seq_ = 0;
     mutable std::mutex         mutex_;
+    std::atomic<bool>          dirty_{false};
 };
 
 } // namespace slapi
