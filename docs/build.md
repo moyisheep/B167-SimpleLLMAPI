@@ -200,3 +200,18 @@ mock 里 `model` 含 `flood` 会连发 40000 帧（约 18MB），9906 端口是"
 | 环境变量 | 配置留空 + `SIMPLELLMAPI_TOKEN=env-secret` | 带 env-secret 才 200，旧 token 401 |
 | `doctor` | `SimpleLLMAPI doctor --config <有 token 的配置>` | 打印 `下游鉴权：已启用（Bearer / x-api-key，token N 字符）` |
 | 界面 | `SimpleLLMAPI-UI --token sk-test-123` / 不带 | 正常出表 / 显示"需要 token" |
+
+## 热重载自测（M3.9）
+
+起两个 mock（9900 持续 429、9903 正常 SSE），配置里放 `priority`、`rpm = 1` 和 `api_token`。
+
+| 场景 | 操作 | 期望 |
+|---|---|---|
+| 改模型列表 | 给某 provider 的 `models` 加一项 | 2 秒内日志 `配置已热重载`，`/v1/models` 出现新模型 |
+| 改 token | 把 `api_token` 换成 T2 | 旧 token 401、新 token 200，日志 `入口鉴权：已更新` |
+| 配额接续 | `rpm = 1` 的 provider 打一次，然后改注释触发重载 | `/api/stats` 的 `rpm_used` 仍为 1，再打一次 503 |
+| 冷却接续 | 让某 provider 429 进入冷却，随即重载 | `/api/stats` 的 `cooldown_s` 仍 >0 |
+| 写坏配置 | 追加一行 `[server]` 制造重复表 | 日志 `配置重载失败，保留原配置`，服务照常 200 |
+| 手动触发 | 改配置后 `kill -HUP <pid>` | 1 秒内生效（不等轮询） |
+| 改 bind/port | 改 `port` | 日志提示需要重启，监听不变 |
+| 并发中重载 | 流式请求进行中改配置 | 流式正常结束，核心不崩 |

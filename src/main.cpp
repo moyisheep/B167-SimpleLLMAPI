@@ -24,6 +24,25 @@
 
 namespace {
 
+#ifdef SIGHUP
+/// 收到 SIGHUP 就重载配置，然后重新挂上下一次等待。
+/// 配置本身也会被每 2 秒的 mtime 轮询发现，这里只是让手动重载快一步。
+struct HupReloader {
+    asio::signal_set signals;
+    slapi::Agent*    agent = nullptr;
+
+    HupReloader(asio::io_context& io, slapi::Agent* a) : signals(io, SIGHUP), agent(a) {}
+
+    void arm() {
+        signals.async_wait([this](const asio::error_code& ec, int) {
+            if (ec) return;
+            agent->reload_config();
+            arm();
+        });
+    }
+};
+#endif
+
 void print_usage() {
     std::printf(
         "SimpleLLMAPI %s — 把多家免费 LLM 端点聚合到一个 OpenAI 兼容接口\n"
@@ -124,6 +143,13 @@ int main(int argc, char** argv) {
             std::printf("下游鉴权：已启用（Bearer / x-api-key，token %zu 字符）\n",
                         config.server.api_token.size());
         }
+        std::printf("配置热重载：开启（2 秒轮询文件变化%s）\n",
+#ifdef SIGHUP
+                    "，也可 kill -HUP"
+#else
+                    ""
+#endif
+        );
         std::printf("provider 数量：%zu\n", config.providers.size());
         for (const auto& provider : config.providers) {
             std::printf("  - %-12s -> %s  (%zu 个模型, 密钥 %zu 个, 权重 %.2f, 优先级 %d",
@@ -144,7 +170,7 @@ int main(int argc, char** argv) {
     try {
         asio::io_context io;
 
-        auto agent  = std::make_shared<slapi::Agent>(io, config);
+        auto agent  = std::make_shared<slapi::Agent>(io, path, config);
         auto server = std::make_shared<slapi::HttpServer>(io, config.server);
         server->set_handler([agent](const slapi::HttpRequest& request,
                                     std::shared_ptr<slapi::Response> response) {
@@ -158,6 +184,11 @@ int main(int argc, char** argv) {
             server->stop();
             io.stop();
         });
+
+#ifdef SIGHUP
+        // 进程级监听，活到退出为止，故意不回收到堆上。
+        (new HupReloader(io, agent.get()))->arm();
+#endif
 
         LOG_INFO("SimpleLLMAPI {} 已启动", SIMPLELLMAPI_VERSION);
         LOG_INFO("API   : http://{}/v1", server->listen_endpoint());

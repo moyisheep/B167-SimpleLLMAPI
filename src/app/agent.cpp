@@ -76,7 +76,7 @@ bool retryable_status(int status) {
 class ChatDispatch : public std::enable_shared_from_this<ChatDispatch> {
 public:
     ChatDispatch(std::shared_ptr<UpstreamEngine> upstream,
-                 Router& router,
+                 std::shared_ptr<Router> router,
                  Metrics& metrics,
                  std::vector<Candidate> candidates,
                  std::string body,
@@ -86,7 +86,7 @@ public:
                  std::size_t output_reserve,
                  std::shared_ptr<Response> response)
         : upstream_(std::move(upstream)),
-          router_(router),
+          router_(std::move(router)),
           metrics_(metrics),
           candidates_(std::move(candidates)),
           body_(std::move(body)),
@@ -163,11 +163,11 @@ private:
         buffer_truncated_ = false;
         started_       = Clock::now();
 
-        router_.note_quota_consumed(current_);
+        router_->note_quota_consumed(current_);
 
         // token 额度同样要先占住：否则几十个并发请求会同时看到"还剩很多"，
         // 一起冲过 tpm 上限。真实用量在请求结束时就地结算。
-        reserved_tokens_ = router_.reserve_tokens(
+        reserved_tokens_ = router_->reserve_tokens(
             current_, static_cast<long long>(prompt_est_ + output_reserve_));
         reserved_active_  = true;
         written_bytes_    = 0;
@@ -264,7 +264,7 @@ private:
                 track_attempt(status > 0 ? status : 200, true);
                 metrics_.note_end(true);
             } else {
-                router_.note_failure(current_, 0, true);
+                router_->note_failure(current_, 0, true);
                 track_attempt(0, false);
                 metrics_.note_end(false);
                 LOG_WARN("{} 流式传输中断：{}", current_.provider_name, error);
@@ -275,7 +275,7 @@ private:
 
         if (!curl_ok) {
             finish_usage(false);
-            router_.note_failure(current_, 0, true);
+            router_->note_failure(current_, 0, true);
             track_attempt(0, false);
             LOG_WARN("{} 连接失败：{}，换下一家", current_.provider_name, error);
             try_next();
@@ -287,7 +287,7 @@ private:
             const int effective = pending_status_ > 0 ? pending_status_ : status;
 
             if (retryable_status(effective)) {
-                router_.note_failure(current_, effective, false);
+                router_->note_failure(current_, effective, false);
                 track_attempt(effective, false);
                 LOG_WARN("{} 返回 HTTP {}，换下一家", current_.provider_name, effective);
                 try_next();
@@ -297,7 +297,7 @@ private:
             if (auto_mode_) {
                 // auto 模式下客户端没指定模型，"这家不认"很可能是 provider 差异而非请求本身有问题，
                 // 记下错误继续找下一家；次数由 kMaxAutoAttempts 封顶。
-                router_.note_failure(current_, effective, false);
+                router_->note_failure(current_, effective, false);
                 track_attempt(effective, false);
                 last_error_status_ = effective;
                 last_error_body_   = error_buffer_;
@@ -334,7 +334,7 @@ private:
     void note_success() {
         const auto ttfb = std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - started_);
-        router_.note_success(current_, ttfb);
+        router_->note_success(current_, ttfb);
     }
 
     /// SSE 尾部只保留最后几 KB：usage 帧一定在流的末尾，前面的大段 delta 不必留。
@@ -354,14 +354,14 @@ private:
         reserved_active_ = false;
 
         if (!committed_output) {
-            router_.settle_tokens(current_, reserved_tokens_, 0);
+            router_->settle_tokens(current_, reserved_tokens_, 0);
             return;
         }
 
         long prompt = 0, completion = 0;
         if (parse_usage_tokens(usage_tail_, prompt, completion)) {
             metrics_.note_tokens(prompt, completion);
-            router_.settle_tokens(current_, reserved_tokens_, prompt + completion);
+            router_->settle_tokens(current_, reserved_tokens_, prompt + completion);
             return;
         }
 
@@ -369,11 +369,13 @@ private:
         completion = tokens_from_stream_bytes(written_bytes_);
         const long prompt_final = static_cast<long>(prompt_est_);
         metrics_.note_tokens(prompt_final, completion);
-        router_.settle_tokens(current_, reserved_tokens_, prompt_final + completion);
+        router_->settle_tokens(current_, reserved_tokens_, prompt_final + completion);
     }
 
     std::shared_ptr<UpstreamEngine> upstream_;
-    Router&                         router_;
+    /// 持有 shared_ptr 而不是引用：热重载换掉 Router 时，
+    /// 这条请求继续在旧 Router 上结算，不会悬空。
+    std::shared_ptr<Router>         router_;
     Metrics&                        metrics_;
     std::vector<Candidate>          candidates_;
     std::size_t                     index_ = 0;
@@ -406,35 +408,131 @@ private:
 
 } // namespace
 
-Agent::Agent(asio::io_context& io, AppConfig config)
-    : io_(io), config_(std::move(config)), router_(std::make_unique<Router>(config_)),
-      flush_timer_(io_) {
+std::shared_ptr<Agent::Runtime> Agent::make_runtime(AppConfig config) {
+    auto runtime    = std::make_shared<Runtime>();
+    // Router 内部持有 const AppConfig&，所以配置必须由 Runtime 一起管住生命周期。
+    runtime->config = std::make_shared<const AppConfig>(std::move(config));
+    runtime->router = std::make_shared<Router>(*runtime->config);
+    return runtime;
+}
+
+Agent::Agent(asio::io_context& io, std::filesystem::path config_path, AppConfig config)
+    : io_(io), runtime_(make_runtime(std::move(config))),
+      config_path_(std::move(config_path)), flush_timer_(io_), reload_timer_(io_) {
     upstream_ = std::make_shared<UpstreamEngine>(io_);
     upstream_->start();
 
-    if (config_.server.state_db.empty()) {
+    if (runtime_->config->server.state_db.empty()) {
         LOG_INFO("未配置状态库，路由状态只保存在内存");
+        watch_config();
         return;
     }
 
     std::string err;
-    if (!store_.open(config_.server.state_db, err)) {
+    if (!store_.open(runtime_->config->server.state_db, err)) {
         LOG_WARN("状态库打开失败，降级为纯内存：{}", err);
+        watch_config();
         return;
     }
 
     std::string payload;
     std::string load_err;
     if (store_.load(payload, load_err)) {
-        const std::size_t restored = router_->restore_state(payload);
-        LOG_INFO("状态库已恢复 {} 条密钥记录（{}）", restored, config_.server.state_db);
+        const std::size_t restored = runtime_->router->restore_state(payload);
+        LOG_INFO("状态库已恢复 {} 条密钥记录（{}）", restored,
+                 runtime_->config->server.state_db);
     } else if (!load_err.empty()) {
         LOG_WARN("状态库读取失败：{}", load_err);
     }
 
-    router_->clear_dirty();
+    runtime_->router->clear_dirty();
     persist_enabled_ = true;
     schedule_flush();
+    watch_config();
+}
+
+// ---------------------------------------------------------------------------
+// 配置热重载
+// ---------------------------------------------------------------------------
+void Agent::watch_config() {
+    if (config_path_.empty()) return;
+
+    std::error_code ec;
+    const auto      mtime = std::filesystem::last_write_time(config_path_, ec);
+    if (!ec) {
+        config_mtime_ = mtime;
+        config_size_  = std::filesystem::file_size(config_path_, ec);
+        if (ec) config_size_ = 0;
+    }
+
+    // 2 秒轮询文件时间戳：Windows/Linux 一套代码，不依赖 inotify；
+    // 编辑器"写临时文件再改名"的保存方式也能发现（大小一起比对）。
+    reload_timer_.expires_after(std::chrono::seconds(2));
+    reload_timer_.async_wait([this](const asio::error_code& ec) {
+        if (ec || shut_down_) return;
+        check_config_mtime();
+        watch_config();
+    });
+}
+
+void Agent::check_config_mtime() {
+    std::error_code ec;
+    const auto      mtime = std::filesystem::last_write_time(config_path_, ec);
+    if (ec) return;   // 文件正在被改写/暂时挪走，等下一轮
+    const std::uintmax_t size = std::filesystem::file_size(config_path_, ec);
+    if (ec) return;
+
+    if (mtime == config_mtime_ && size == config_size_) return;
+
+    config_mtime_ = mtime;
+    config_size_  = size;
+    reload_config();
+}
+
+bool Agent::reload_config() {
+    if (config_path_.empty()) {
+        LOG_WARN("没有配置文件路径，无法热重载");
+        return false;
+    }
+
+    AppConfig   fresh;
+    std::string err;
+    if (!load_config(config_path_, fresh, err)) {
+        // 解析失败保留旧配置：正在服务的进程不能因为一次手滑就停摆。
+        LOG_WARN("配置重载失败，保留原配置：{}", err);
+        return false;
+    }
+
+    auto next = make_runtime(std::move(fresh));
+
+    // 冷却、配额窗口、被停用的密钥按 provider 名 + 密钥指纹接到新路由器上；
+    // 新配置里已经删掉的 provider 自然丢掉。
+    const std::size_t migrated =
+        next->router->restore_state(runtime_->router->serialize_state());
+
+    const AppConfig& new_server = *next->config;
+    const AppConfig& old_server = *runtime_->config;
+
+    if (new_server.server.bind != old_server.server.bind ||
+        new_server.server.port != old_server.server.port) {
+        LOG_WARN("bind/port 已改动，但热重载不换监听地址（仍是 {}:{}），需要重启",
+                 old_server.server.bind, old_server.server.port);
+    }
+    if (new_server.server.state_db != old_server.server.state_db) {
+        LOG_WARN("state_db 已改动，但热重载不会重开状态库，需要重启");
+    }
+
+    LOG_INFO("配置已热重载：{} 个 provider（迁移 {} 条密钥状态）", new_server.providers.size(),
+             migrated);
+    if (old_server.server.api_token != new_server.server.api_token) {
+        LOG_INFO("入口鉴权：{}", new_server.server.api_token.empty() ? "已关闭" : "已更新");
+    }
+
+    // 旧路由器上还没落盘的变化先写掉（迁移已经带过去了，这里只是别让库里落后）。
+    flush_state();
+
+    runtime_ = next;
+    return true;
 }
 
 Agent::~Agent() { shutdown(); }
@@ -444,6 +542,7 @@ void Agent::shutdown() {
     shut_down_ = true;
 
     flush_timer_.cancel();
+    reload_timer_.cancel();
 
     // 退出前最后写一次，否则关得太快会丢掉最后一秒的变化。
     flush_state();
@@ -464,18 +563,23 @@ void Agent::schedule_flush() {
 }
 
 void Agent::flush_state() {
-    if (!persist_enabled_ || !router_->dirty()) return;
+    if (!persist_enabled_) return;
+
+    const auto& router = runtime_->router;
+    if (!router->dirty()) return;
 
     std::string err;
-    if (!store_.save(router_->serialize_state(), err)) {
+    if (!store_.save(router->serialize_state(), err)) {
         LOG_WARN("状态落盘失败：{}", err);
         return;
     }
-    router_->clear_dirty();
+    router->clear_dirty();
 }
 
 void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> response) {
     const std::string_view path = request.path();
+    // 整条请求用同一份配置快照：这期间即使发生热重载，行为也是一致的。
+    const auto rt = runtime_;
 
     if (path == "/healthz") {
         handle_health(std::move(response));
@@ -484,7 +588,7 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
 
     // 配了 api_token 就要求鉴权。只有 /healthz 豁免（给探活/守护脚本用）；
     // 其余全部路径（含 / 与 /api/stats）都要 token，免得本机任意进程顺手读到状态。
-    if (!config_.server.api_token.empty()) {
+    if (!rt->config->server.api_token.empty()) {
         std::string_view provided;
         const std::string_view auth = request.header("authorization");
         if (starts_with_ci(auth, "Bearer ")) {
@@ -493,7 +597,7 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
             provided = request.header("x-api-key");
         }
 
-        if (provided.empty() || !token_equal(provided, config_.server.api_token)) {
+        if (provided.empty() || !token_equal(provided, rt->config->server.api_token)) {
             response->send_json(401,
                                 error_json("缺少或错误的 API token（Authorization: Bearer <token>）",
                                            "invalid_api_key"));
@@ -540,16 +644,17 @@ void Agent::handle_health(std::shared_ptr<Response> response) {
     response->send_json(
         200,
         fmt::format(R"({{"status":"ok","version":"{}","providers":{}}})",
-                    SIMPLELLMAPI_VERSION, config_.providers.size()));
+                    SIMPLELLMAPI_VERSION, runtime_->config->providers.size()));
 }
 
 void Agent::handle_models(std::shared_ptr<Response> response) {
+    const auto& config = *runtime_->config;
     std::string json;
-    json.reserve(64 + config_.providers.size() * 128);
+    json.reserve(64 + config.providers.size() * 128);
     json += R"({"object":"list","data":[)";
 
     bool first = true;
-    for (const ProviderConfig& provider : config_.providers) {
+    for (const ProviderConfig& provider : config.providers) {
         for (const std::string& model : provider.models) {
             if (!first) json += ",";
             first = false;
@@ -563,6 +668,9 @@ void Agent::handle_models(std::shared_ptr<Response> response) {
 }
 
 void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> response) {
+    const auto  rt     = runtime_;
+    const auto& config = *rt->config;
+
     std::string requested_model;
     if (!json_get_top_string(request.body, "model", requested_model)) {
         response->send_json(400, bad_request("请求体缺少字符串字段 model"));
@@ -575,13 +683,13 @@ void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> re
     const std::size_t output_reserve = estimate_output_tokens(request.body, kDefaultOutputReserve);
 
     std::vector<Candidate> candidates =
-        router_->candidates_for(requested_model, prompt_est);
+        rt->router->candidates_for(requested_model, prompt_est);
     if (candidates.empty()) {
         const bool is_auto = requested_model.empty() || requested_model == "auto";
         if (!is_auto) {
             // 区分"没这家模型"和"有但都在冷却/超配额"，前者是客户端拼错了。
             bool known = false;
-            for (const ProviderConfig& provider : config_.providers) {
+            for (const ProviderConfig& provider : config.providers) {
                 if (std::find(provider.models.begin(), provider.models.end(), requested_model) !=
                     provider.models.end()) {
                     known = true;
@@ -603,14 +711,16 @@ void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> re
     metrics_.note_request();
 
     auto dispatcher = std::make_shared<ChatDispatch>(
-        upstream_, *router_, metrics_, std::move(candidates), request.body, requested_model,
+        upstream_, rt->router, metrics_, std::move(candidates), request.body, requested_model,
         requested_model.empty() || requested_model == "auto", prompt_est, output_reserve,
         std::move(response));
     dispatcher->start();
 }
 
 void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> response) {
-    const std::vector<ProviderInfo>          providers = router_->snapshot();
+    const auto rt = runtime_;
+
+    const std::vector<ProviderInfo>          providers = rt->router->snapshot();
     const std::unordered_map<std::string, ProviderMetric>& pmetrics = metrics_.providers();
     const std::unordered_map<std::string, ModelMetric>&    mmetrics = metrics_.models();
 
@@ -624,7 +734,7 @@ void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> r
         out += "#meta\n";
         out += fmt::format("version\t{}\n", SIMPLELLMAPI_VERSION);
         out += fmt::format("uptime_s\t{}\n", metrics_.uptime_seconds());
-        out += fmt::format("port\t{}\n", config_.server.port);
+        out += fmt::format("port\t{}\n", rt->config->server.port);
         out += fmt::format("requests\t{}\n", metrics_.requests());
         out += fmt::format("ok\t{}\n", metrics_.ok());
         out += fmt::format("fail\t{}\n", metrics_.fail());
@@ -667,7 +777,7 @@ void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> r
     std::string json;
     json.reserve(768 + providers.size() * 160);
     json += fmt::format(R"({{"version":"{}","uptime_s":{},"port":{},)", SIMPLELLMAPI_VERSION,
-                        metrics_.uptime_seconds(), config_.server.port);
+                        metrics_.uptime_seconds(), rt->config->server.port);
     json += fmt::format(R"("totals":{{"requests":{},"ok":{},"fail":{},"tokens":{}}},)", metrics_.requests(),
                         metrics_.ok(), metrics_.fail(), metrics_.tokens_total());
 

@@ -17,7 +17,8 @@
 | M3.6 | TPM 限流：prompt 预扣 + 上游 `usage` 结算，跨重启保留 | 完成 |
 | M3.7 | 下游背压（暂停上游）、客户端断开取消上游、上游卡死检测、批量写 | 完成 |
 | M3.8 | 本机入口鉴权：`server.api_token`，Bearer / `x-api-key`，恒定时间比较 | 完成 |
-| M4 | 目录热更新、托盘/自启、注册系统服务 | 待做 |
+| M3.9 | 配置热重载：文件变了就地换 provider/配额/token，状态不丢 | 完成 |
+| M4 | 模型目录热更新、托盘/自启、注册系统服务 | 待做 |
 
 ## 两个可执行文件
 
@@ -68,7 +69,7 @@ SimpleLLMAPI.exe serve      # 默认就是 serve
 ```
 
 ```
-INFO  SimpleLLMAPI 0.4.2 已启动
+INFO  SimpleLLMAPI 0.4.3 已启动
 INFO  API   : http://127.0.0.1:8787/v1
 INFO  鉴权  : 已启用（Bearer / x-api-key）      # 未配 api_token 时这行不出现
 INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
@@ -140,6 +141,28 @@ curl -H "x-api-key: sk-xxx"              http://127.0.0.1:8787/v1/models
 控制台要显示状态，启动时也带上同一个 token：`SimpleLLMAPI-UI.exe --token sk-xxx`；
 没带就只会显示"需要 token"。
 
+## 配置热重载
+
+改配置**不用重启**：进程每 2 秒比对一次配置文件的时间戳和大小，变了就重新解析并整体换掉
+provider 列表、配额、密钥池、`api_token`。Windows/Linux 同一套逻辑，不依赖 inotify。
+Linux 下也可以 `kill -HUP <pid>` 立刻触发（比等轮询快一点）。
+
+换配置时会做两件事：
+
+1. **状态接续**。旧路由器把（冷却剩余时间、rpm/rpd/tpm 计数、被停用的密钥、EWMA 延迟）
+   序列化出来，按 `provider 名 + 密钥指纹` 迁移到新路由器上；新配置里删掉的 provider 自然丢弃。
+   所以调顺序、加模型、换权重都不会让配额"清零重来"。
+2. **解析失败就退回**。TOML 写坏了只打一条 `WARN 配置重载失败，保留原配置`，旧配置继续服务，
+   不会因为一次手滑断开所有客户端。
+
+热重载的边界（这几项改了要重启，日志会提醒）：
+
+- `bind` / `port`：监听地址是启动时绑的
+- `state_db`：状态库句柄不重开
+- 已经在飞的请求按旧配置跑完，它的 token 结算落在旧路由器上（那一小段用量不计入新计数）
+
+进程内换的是 `shared_ptr`，正在处理的请求持着旧的配置和路由器，所以重载不会让任何请求悬空。
+
 ## TPM 限流
 
 `tpm` 是每分钟 token 上限（按密钥计，多密钥各自独立，汇总到 provider 层展示）。
@@ -208,7 +231,7 @@ SimpleLLMAPI-UI [--port <n>] [--token <token>]
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M3.8）
+## 已知限制（M3.9）
 
 - 流式响应结束即关连接（客户端无法判断 SSE 何时结束），普通 JSON 响应可复用连接
 - 持久化只覆盖路由状态，不存请求日志和响应内容
@@ -217,7 +240,8 @@ SimpleLLMAPI-UI [--port <n>] [--token <token>]
 - 背压按"下游待写字节"判断，单个超大响应不读时会一直暂停到客户端恢复或超时
 - 不支持 HTTP 代理配置
 - 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟
-- 鉴权是"单 token 全放行"，没有多用户、权限分级和撤销列表；token 也不支持热更新
+- 鉴权是"单 token 全放行"，没有多用户、权限分级和撤销列表
+- 热重载不换 `bind`/`port`/`state_db`；在飞请求的 token 结算落在旧路由器上
 
 ## 许可证
 
