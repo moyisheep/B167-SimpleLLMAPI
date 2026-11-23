@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SimpleLLMAPI VERSION 0.4.1 LANGUAGES CXX)
+project(SimpleLLMAPI VERSION 0.4.2 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # 全局设定

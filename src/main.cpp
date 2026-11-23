@@ -118,6 +118,12 @@ int main(int argc, char** argv) {
         std::printf("状态库：%s\n",
                     config.server.state_db.empty() ? "（关闭，仅内存）"
                                                    : config.server.state_db.c_str());
+        if (config.server.api_token.empty()) {
+            std::printf("下游鉴权：未启用（任何本机进程都能调用；需要时配 server.api_token）\n");
+        } else {
+            std::printf("下游鉴权：已启用（Bearer / x-api-key，token %zu 字符）\n",
+                        config.server.api_token.size());
+        }
         std::printf("provider 数量：%zu\n", config.providers.size());
         for (const auto& provider : config.providers) {
             std::printf("  - %-12s -> %s  (%zu 个模型, 密钥 %zu 个, 权重 %.2f, 优先级 %d",
@@ -156,6 +162,9 @@ int main(int argc, char** argv) {
         LOG_INFO("SimpleLLMAPI {} 已启动", SIMPLELLMAPI_VERSION);
         LOG_INFO("API   : http://{}/v1", server->listen_endpoint());
         LOG_INFO("配置 : {}", path.string());
+        if (!config.server.api_token.empty()) {
+            LOG_INFO("鉴权 : 已启用（Bearer / x-api-key）");
+        }
         for (const auto& provider : config.providers) {
             LOG_INFO("上游 : {} -> {} ({} 个模型)", provider.name,
                      provider.base_url, provider.models.size());

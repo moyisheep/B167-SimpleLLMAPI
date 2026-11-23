@@ -181,3 +181,22 @@ mock 里 `model` 含 `flood` 会连发 40000 帧（约 18MB），9906 端口是"
 | `flood` + 读两帧就断开 | 日志 `客户端已断开，取消上游`；mock 侧"上游被中断"，发出的帧数远小于 40000 |
 | 客户端取消后 | provider `fail` 不增加、不进入冷却（取消不是上游的错） |
 | 请求 `stall` | 约 30 秒后日志 `流式传输中断：Timeout was reached`，已吐过的首帧之后按收尾处理 |
+
+## 入口鉴权自测（M3.8）
+
+配置里加 `api_token = "sk-test-123"`（或留空、用 `SIMPLELLMAPI_TOKEN=sk-test-123` 启动），
+启动日志应出现 `鉴权 : 已启用（Bearer / x-api-key）`。
+
+| 场景 | 用 curl 打 | 期望 |
+|---|---|---|
+| 探活 | `/healthz` 不带 token | 200 |
+| 无 token | `/v1/models` | 401 `invalid_api_key` |
+| Bearer 正确 | `-H "Authorization: Bearer sk-test-123" /v1/models` | 200 |
+| Bearer 错误 | `-H "Authorization: Bearer wrong" /v1/models` | 401 |
+| 小写前缀 | `-H "Authorization: bearer sk-test-123" /v1/models` | 200 |
+| x-api-key | `-H "x-api-key: sk-test-123" /v1/models` | 200 |
+| 状态接口 | `/api/stats` 不带 token / 带 token | 401 / 200 |
+| 转发 | `/v1/chat/completions` 不带 / 带 token | 401 / 正常流式 |
+| 环境变量 | 配置留空 + `SIMPLELLMAPI_TOKEN=env-secret` | 带 env-secret 才 200，旧 token 401 |
+| `doctor` | `SimpleLLMAPI doctor --config <有 token 的配置>` | 打印 `下游鉴权：已启用（Bearer / x-api-key，token N 字符）` |
+| 界面 | `SimpleLLMAPI-UI --token sk-test-123` / 不带 | 正常出表 / 显示"需要 token" |

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define U8(s) wxString::FromUTF8(s)
@@ -210,10 +211,10 @@ private:
 // ---------------------------------------------------------------------------
 class MainFrame : public wxFrame {
 public:
-    explicit MainFrame(int port)
+    explicit MainFrame(int port, wxString token)
         : wxFrame(nullptr, wxID_ANY, U8("SimpleLLMAPI 控制台"), wxDefaultPosition,
                   wxSize(1060, 720)),
-          port_(port), timer_(this) {
+          port_(port), token_(std::move(token)), timer_(this) {
         SetMinSize(wxSize(820, 560));
 
         auto* root = new wxBoxSizer(wxVERTICAL);
@@ -305,6 +306,10 @@ private:
             summary_->SetLabel(U8("核心未连接"));
             return;
         }
+        // 核心开了 api_token 时，界面也要带同一个 token 才能取数。
+        if (!token_.empty()) {
+            request_.SetHeader("Authorization", "Bearer " + token_);
+        }
         request_.Start();
         in_flight_ = true;
     }
@@ -313,6 +318,11 @@ private:
         switch (evt.GetState()) {
             case wxWebRequest::State_Completed:
                 in_flight_ = false;
+                if (evt.GetResponse().GetStatus() == 401) {
+                    summary_->SetLabel(
+                        U8("需要 token · 启动时加 --token <与核心一致的 token>"));
+                    break;
+                }
                 Apply(evt.GetResponse().AsString().ToStdString());
                 break;
             case wxWebRequest::State_Failed:
@@ -402,6 +412,7 @@ private:
     }
 
     int            port_;
+    wxString       token_;
     wxTimer        timer_;
     wxWebRequest   request_;
     bool           in_flight_ = false;
@@ -417,13 +428,18 @@ private:
 class UiApp : public wxApp {
 public:
     bool OnInit() override {
-        long port = 8787;
+        long     port = 8787;
+        wxString token;
         for (int i = 1; i < argc; ++i) {
             const wxString arg = argv[i];
-            if (arg == "--port" && i + 1 < argc) argv[++i].ToLong(&port);
+            if (arg == "--port" && i + 1 < argc) {
+                argv[++i].ToLong(&port);
+            } else if (arg == "--token" && i + 1 < argc) {
+                token = argv[++i];
+            }
         }
 
-        auto* frame = new MainFrame(static_cast<int>(port));
+        auto* frame = new MainFrame(static_cast<int>(port), std::move(token));
         frame->Show();
         return true;
     }

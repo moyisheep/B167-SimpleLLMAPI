@@ -16,6 +16,7 @@
 | M3.5 | 下游 keep-alive 连接复用、`Transfer-Encoding: chunked` 请求体 | 完成 |
 | M3.6 | TPM 限流：prompt 预扣 + 上游 `usage` 结算，跨重启保留 | 完成 |
 | M3.7 | 下游背压（暂停上游）、客户端断开取消上游、上游卡死检测、批量写 | 完成 |
+| M3.8 | 本机入口鉴权：`server.api_token`，Bearer / `x-api-key`，恒定时间比较 | 完成 |
 | M4 | 目录热更新、托盘/自启、注册系统服务 | 待做 |
 
 ## 两个可执行文件
@@ -42,6 +43,8 @@ bind = "127.0.0.1"
 port = 8787
 # 留空就放在配置文件同目录；填 "off" 关闭持久化
 state_db = ""
+# 下游鉴权 token：留空 = 不校验；配上之后除 /healthz 外都要带 token
+api_token = ""
 
 [[provider]]
 name     = "groq"
@@ -65,8 +68,9 @@ SimpleLLMAPI.exe serve      # 默认就是 serve
 ```
 
 ```
-INFO  SimpleLLMAPI 0.4.0 已启动
+INFO  SimpleLLMAPI 0.4.2 已启动
 INFO  API   : http://127.0.0.1:8787/v1
+INFO  鉴权  : 已启用（Bearer / x-api-key）      # 未配 api_token 时这行不出现
 INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
 ```
 
@@ -76,6 +80,7 @@ INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
 from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="anything")
+# 配了 server.api_token 时，这里的 api_key 就填那个 token
 
 stream = client.chat.completions.create(
     model="llama-3.1-8b-instant",   # 或 "auto"
@@ -90,7 +95,7 @@ for chunk in stream:
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/healthz` | 存活与 provider 数量 |
+| GET | `/healthz` | 存活与 provider 数量（唯一免鉴权的路径） |
 | GET | `/v1/models` | 所有已配置模型 |
 | POST | `/v1/chat/completions` | 支持 `stream: true`，上游 SSE 逐块透传 |
 | GET | `/api/stats` | 运行状态：provider 冷却/配额（rpm/rpd/tpm）/延迟、按模型统计、累计 token、最近 40 次尝试（JSON） |
@@ -109,6 +114,31 @@ for chunk in stream:
 - 5xx / 连不上 → 退避重试；同一家连续 3 次失败整家冷却 30s
 - 其它 4xx（如 400） → 客户端问题，原样透传不重试；`auto` 模式下除外（换家，最多 4 次）
 - 已经向下游吐过内容就不再回退，只收尾
+
+## 入口鉴权
+
+默认只绑 `127.0.0.1`，同机进程已经能直接调了。要让别的程序不能顺手用你的额度
+（或以后把 `bind` 改到 `0.0.0.0`），配一个 token：
+
+```toml
+[server]
+api_token = "sk-随便一串足够长的随机字符"
+```
+
+也可以不落文件，走环境变量：配置留空时读 `SIMPLELLMAPI_TOKEN`（开机脚本里注入更方便）。
+配置里写了就以配置为准。
+
+开启后**只有 `/healthz` 免鉴权**，其余路径（`/v1/*`、`/api/stats`、`/`）都要带：
+
+```bash
+curl -H "Authorization: Bearer sk-xxx" http://127.0.0.1:8787/v1/models
+curl -H "x-api-key: sk-xxx"              http://127.0.0.1:8787/v1/models
+```
+
+两种写法等价，`Bearer ` 前缀大小写不敏感。校验用恒定时间比较，不做长度短路；
+失败返回 401 `{"error":{"message":...,"type":"invalid_api_key"}}`。
+控制台要显示状态，启动时也带上同一个 token：`SimpleLLMAPI-UI.exe --token sk-xxx`；
+没带就只会显示"需要 token"。
 
 ## TPM 限流
 
@@ -170,13 +200,15 @@ for chunk in stream:
 SimpleLLMAPI [serve] [--config <path>] [--port <n>] [--log-level trace|debug|info|warn|error]
 SimpleLLMAPI doctor
 SimpleLLMAPI --version
+
+SimpleLLMAPI-UI [--port <n>] [--token <token>]
 ```
 
 ## 构建
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M3.7）
+## 已知限制（M3.8）
 
 - 流式响应结束即关连接（客户端无法判断 SSE 何时结束），普通 JSON 响应可复用连接
 - 持久化只覆盖路由状态，不存请求日志和响应内容
@@ -185,6 +217,7 @@ SimpleLLMAPI --version
 - 背压按"下游待写字节"判断，单个超大响应不读时会一直暂停到客户端恢复或超时
 - 不支持 HTTP 代理配置
 - 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟
+- 鉴权是"单 token 全放行"，没有多用户、权限分级和撤销列表；token 也不支持热更新
 
 ## 许可证
 
