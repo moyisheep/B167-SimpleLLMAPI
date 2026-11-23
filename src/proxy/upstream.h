@@ -40,18 +40,29 @@ public:
     void stop();
 
     using CallbacksPtr = std::shared_ptr<UpstreamCallbacks>;
-    void submit(UpstreamRequest request, CallbacksPtr callbacks);
+
+    /// 提交一个上游请求，返回作业 id（后续 pause / cancel 用它定位）。
+    unsigned long long submit(UpstreamRequest request, CallbacksPtr callbacks);
+
+    /// 暂停/恢复某个作业的接收。下游积压时用来把压力传导回上游。
+    void pause(unsigned long long id, bool paused);
+
+    /// 取消某个作业。回调会收到 on_end(false)，通常在客户端断开时调用。
+    void cancel(unsigned long long id);
 
     struct Job;   // 定义在 .cpp
 
 private:
     void thread_main();
-    void finish_job(const std::shared_ptr<Job>& job, CURLcode result);
+    void finish_job(const std::shared_ptr<Job>& job, CURLcode result, bool cancelled = false);
 
     asio::io_context&                io_;
     std::thread                      thread_;
     std::mutex                       mutex_;
     std::vector<std::shared_ptr<Job>> pending_;
+    std::vector<std::pair<unsigned long long, bool>> pending_pause_;
+    std::vector<unsigned long long>  pending_cancel_;
+    std::atomic<unsigned long long>  next_id_{1};
     std::atomic<bool>                stopping_{false};
     CURLM*                           multi_ = nullptr;
 };

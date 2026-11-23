@@ -40,6 +40,7 @@ struct UpstreamEngine::Job {
     asio::io_context*                  io      = nullptr;
     CURL*                              easy    = nullptr;
     curl_slist*                        slist   = nullptr;
+    unsigned long long                 id      = 0;
     int                                status  = 0;
     std::string                        content_type;
     bool                               began   = false;
@@ -112,16 +113,36 @@ void UpstreamEngine::stop() {
     if (thread_.joinable()) thread_.join();
 }
 
-void UpstreamEngine::submit(UpstreamRequest request, CallbacksPtr callbacks) {
-    if (stopping_.load()) return;
+unsigned long long UpstreamEngine::submit(UpstreamRequest request, CallbacksPtr callbacks) {
+    if (stopping_.load()) return 0;
 
     auto job  = std::make_shared<Job>();
     job->req  = std::move(request);
     job->cb   = std::move(callbacks);
     job->io   = &io_;
+    job->id   = next_id_.fetch_add(1, std::memory_order_relaxed);
+
+    const unsigned long long id = job->id;
 
     std::lock_guard<std::mutex> lock(mutex_);
     pending_.push_back(std::move(job));
+    if (multi_) curl_multi_wakeup(multi_);
+    return id;
+}
+
+void UpstreamEngine::pause(unsigned long long id, bool paused) {
+    if (id == 0) return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_pause_.emplace_back(id, paused);
+    if (multi_) curl_multi_wakeup(multi_);
+}
+
+void UpstreamEngine::cancel(unsigned long long id) {
+    if (id == 0) return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_cancel_.push_back(id);
     if (multi_) curl_multi_wakeup(multi_);
 }
 
@@ -136,9 +157,28 @@ void UpstreamEngine::thread_main() {
 
     while (!stopping_.load()) {
         std::vector<std::shared_ptr<Job>> incoming;
+        std::vector<unsigned long long>   cancels;
+        std::vector<std::pair<unsigned long long, bool>> pauses;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             incoming.swap(pending_);
+            cancels.swap(pending_cancel_);
+            pauses.swap(pending_pause_);
+        }
+
+        // 还没进 multi 就被取消的作业，直接结束，别白建连接。
+        if (!cancels.empty()) {
+            for (auto it = incoming.begin(); it != incoming.end();) {
+                if (std::find(cancels.begin(), cancels.end(), (*it)->id) != cancels.end()) {
+                    auto cb = (*it)->cb;
+                    asio::post(io_, [cb] {
+                        if (cb && cb->on_end) cb->on_end(false, -1, "客户端断开");
+                    });
+                    it = incoming.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
 
         for (const auto& job : incoming) {
@@ -172,6 +212,10 @@ void UpstreamEngine::thread_main() {
             curl_easy_setopt(easy, CURLOPT_HEADERDATA, job.get());
             curl_easy_setopt(easy, CURLOPT_NOSIGNAL, 1L);
             curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, 15000L);
+            // 流式请求不能设总超时（会切断正常的长输出），只判断"有没有在动"：
+            // 30 秒内一个字节都没进来，就当上游卡死，按传输错误处理并换家。
+            curl_easy_setopt(easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+            curl_easy_setopt(easy, CURLOPT_LOW_SPEED_TIME, 30L);
             curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
             curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
             curl_easy_setopt(easy, CURLOPT_SSL_VERIFYPEER, 1L);
@@ -180,6 +224,31 @@ void UpstreamEngine::thread_main() {
 
             curl_multi_add_handle(multi, easy);
             active.push_back(job);
+        }
+
+        // 已经在 multi 里的取消
+        for (unsigned long long id : cancels) {
+            auto it = std::find_if(active.begin(), active.end(),
+                                   [id](const std::shared_ptr<Job>& j) { return j->id == id; });
+            if (it == active.end()) continue;
+
+            std::shared_ptr<Job> job = *it;
+            active.erase(it);
+
+            curl_multi_remove_handle(multi, job->easy);
+            finish_job(job, CURLE_ABORTED_BY_CALLBACK, true);
+            curl_easy_cleanup(job->easy);
+            if (job->slist) curl_slist_free_all(job->slist);
+            job->easy  = nullptr;
+            job->slist = nullptr;
+        }
+
+        // 下游积压时的暂停/恢复
+        for (const auto& [id, paused] : pauses) {
+            auto it = std::find_if(active.begin(), active.end(),
+                                   [id](const std::shared_ptr<Job>& j) { return j->id == id; });
+            if (it == active.end()) continue;
+            curl_easy_pause((*it)->easy, paused ? CURLPAUSE_RECV : CURLPAUSE_CONT);
         }
 
         int running = 0;
@@ -232,13 +301,14 @@ void UpstreamEngine::thread_main() {
     }
 }
 
-void UpstreamEngine::finish_job(const std::shared_ptr<Job>& job, CURLcode result) {
+void UpstreamEngine::finish_job(const std::shared_ptr<Job>& job, CURLcode result, bool cancelled) {
     const bool ok = (result == CURLE_OK);
 
     std::string error;
-    if (!ok) error = curl_easy_strerror(result);
+    if (!ok) error = cancelled ? "客户端断开" : curl_easy_strerror(result);
 
-    const int         status = job->status;
+    // status 传 -1 表示是我们主动掐掉的，不是上游的错，上层不该记成上游失败。
+    const int         status = cancelled ? -1 : job->status;
     const bool        began  = job->began;
     const std::string ct     = job->content_type;
     auto              cb     = job->cb;
