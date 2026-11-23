@@ -22,6 +22,7 @@ struct Meta {
     long        requests = 0;
     long        ok       = 0;
     long        fail     = 0;
+    long        tokens   = 0;
 };
 
 struct ProvRow {
@@ -37,6 +38,8 @@ struct ProvRow {
     int         rpm_limit = 0;
     int         rpd_used  = 0;
     int         rpd_limit = 0;
+    int         tpm_used  = 0;
+    int         tpm_limit = 0;
     int         disabled  = 0;
 };
 
@@ -94,6 +97,7 @@ void parse_stats(const std::string& body, Meta& meta, std::vector<ProvRow>& prov
             else if (f[0] == "requests") meta.requests = to_long(f[1]);
             else if (f[0] == "ok") meta.ok = to_long(f[1]);
             else if (f[0] == "fail") meta.fail = to_long(f[1]);
+            else if (f[0] == "tokens") meta.tokens = to_long(f[1]);
             continue;
         }
 
@@ -114,6 +118,10 @@ void parse_stats(const std::string& body, Meta& meta, std::vector<ProvRow>& prov
             p.rpd_used  = static_cast<int>(to_long(f[10]));
             p.rpd_limit = static_cast<int>(to_long(f[11]));
             p.disabled  = static_cast<int>(to_long(f[12]));
+            if (f.size() >= 15) {
+                p.tpm_used  = static_cast<int>(to_long(f[13]));
+                p.tpm_limit = static_cast<int>(to_long(f[14]));
+            }
             provs.push_back(std::move(p));
             continue;
         }
@@ -253,7 +261,7 @@ public:
                                      wxALIGN_LEFT, wxDATAVIEW_COL_RESIZABLE);
         providers_->AppendTextColumn(U8("延迟"), wxDATAVIEW_CELL_INERT, 75,
                                      wxALIGN_LEFT, wxDATAVIEW_COL_RESIZABLE);
-        providers_->AppendTextColumn(U8("配额 rpm / rpd"), wxDATAVIEW_CELL_INERT, 130,
+        providers_->AppendTextColumn(U8("配额 rpm / rpd / tpm"), wxDATAVIEW_CELL_INERT, 170,
                                      wxALIGN_LEFT, wxDATAVIEW_COL_RESIZABLE);
 
         recent_ = new wxListCtrl(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
@@ -328,8 +336,9 @@ private:
         parse_stats(body, meta, provs, recs);
 
         summary_->SetLabel(wxString::Format(
-            U8("v%s · 运行 %ld 分钟 · 请求 %ld（成功 %ld / 失败 %ld）"), meta.version,
-            meta.uptime_s / 60, meta.requests, meta.ok, meta.fail));
+            U8("v%s · 运行 %ld 分钟 · 请求 %ld（成功 %ld / 失败 %ld）· 用量 %ld token"),
+            meta.version, meta.uptime_s / 60, meta.requests, meta.ok, meta.fail,
+            meta.tokens));
 
         providers_->DeleteAllItems();
         for (const ProvRow& p : provs) {
@@ -343,12 +352,14 @@ private:
             }
 
             wxString quota = U8("不限");
-            if (p.rpm_limit > 0 || p.rpd_limit > 0) {
+            if (p.rpm_limit > 0 || p.rpd_limit > 0 || p.tpm_limit > 0) {
                 quota = wxString::Format(
-                    "%s / %s",
+                    "%s / %s / %s",
                     p.rpm_limit > 0 ? wxString::Format("%d/%d", p.rpm_used, p.rpm_limit)
                                     : wxString("-"),
                     p.rpd_limit > 0 ? wxString::Format("%d/%d", p.rpd_used, p.rpd_limit)
+                                    : wxString("-"),
+                    p.tpm_limit > 0 ? wxString::Format("%d/%d", p.tpm_used, p.tpm_limit)
                                     : wxString("-"));
             }
 

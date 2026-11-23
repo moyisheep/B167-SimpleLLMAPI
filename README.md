@@ -14,7 +14,8 @@
 | M2.5 | 路由状态 SQLite 持久化（配额计数、冷却、密钥停用跨重启） | 完成 |
 | M3 | 状态接口 `/api/stats` + wxWidgets 控制台（provider 表、最近请求、延迟曲线） | 完成（界面待 Windows 实测） |
 | M3.5 | 下游 keep-alive 连接复用、`Transfer-Encoding: chunked` 请求体 | 完成 |
-| M4 | 目录热更新、托盘/自启、发布打包 | 待做 |
+| M3.6 | TPM 限流：prompt 预扣 + 上游 `usage` 结算，跨重启保留 | 完成 |
+| M4 | 目录热更新、托盘/自启、注册系统服务 | 待做 |
 
 ## 两个可执行文件
 
@@ -50,6 +51,7 @@ priority = 1        # 越小越优先（硬规则）
 weight   = 1.0      # 同优先级内按权重×配额×成功率×延迟打分
 rpm      = 30       # 每分钟上限，0 不限
 rpd      = 14000    # 每天上限，0 不限
+tpm      = 6000     # 每分钟 token 上限，0 不限
 ```
 
 `api_keys` 不写时会读环境变量 `SIMPLELLMAPI_GROQ_KEY`；单值 `api_key` 仍然支持，会自动并入密钥池。
@@ -62,7 +64,7 @@ SimpleLLMAPI.exe serve      # 默认就是 serve
 ```
 
 ```
-INFO  SimpleLLMAPI 0.2.0 已启动
+INFO  SimpleLLMAPI 0.4.0 已启动
 INFO  API   : http://127.0.0.1:8787/v1
 INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
 ```
@@ -90,7 +92,7 @@ for chunk in stream:
 | GET | `/healthz` | 存活与 provider 数量 |
 | GET | `/v1/models` | 所有已配置模型 |
 | POST | `/v1/chat/completions` | 支持 `stream: true`，上游 SSE 逐块透传 |
-| GET | `/api/stats` | 运行状态：provider 冷却/配额/延迟、按模型统计、最近 40 次尝试（JSON） |
+| GET | `/api/stats` | 运行状态：provider 冷却/配额（rpm/rpd/tpm）/延迟、按模型统计、累计 token、最近 40 次尝试（JSON） |
 | GET | `/api/stats?format=tsv` | 同上，扁平 TSV，界面用这个（`text/tab-separated-values`） |
 | GET | `/` | 服务信息 |
 
@@ -107,11 +109,31 @@ for chunk in stream:
 - 其它 4xx（如 400） → 客户端问题，原样透传不重试；`auto` 模式下除外（换家，最多 4 次）
 - 已经向下游吐过内容就不再回退，只收尾
 
+## TPM 限流
+
+`tpm` 是每分钟 token 上限（按密钥计，多密钥各自独立，汇总到 provider 层展示）。
+
+免费端点通常同时限 req/min 和 tokens/min。只看请求数的话，一次长上下文就能撞限额，
+而 tpm 又是最容易被上游直接 429 的那一类。这里的做法是**先占后结算**：
+
+1. 请求进来先估算 prompt token（CJK 约 1 字 1 token，ASCII 约 3.5 字符 1 token），
+   再加上输出预留（客户端写的 `max_tokens` / `max_completion_tokens`，没写按 256），
+   先把额度占住 —— 不然几十个并发会同时看到"还剩很多"，一起冲过上限。
+2. 剩余额度连这次的 prompt 都装不下的 provider 直接跳过。预检只看 prompt，
+   不看输出预留，否则 tpm 小的账号会被一刀切成"永远没额度"。
+3. 请求结束就结算：上游给了 `usage`（`prompt_tokens`/`completion_tokens`，也认
+   `input_tokens`/`output_tokens`）就按真实值多退少补；流式不带 usage 时，按写出的
+   SSE 字节折算（每帧约 30~40 字节包装，所以按 0.05 token/字节，比真实值略高）。
+4. 4xx/5xx/连不上 —— 这条上游根本没产出内容，额度全额退还。
+
+单次预留封顶 `tpm/4`，避免一个 `max_tokens: 8192` 的请求独吞整分钟额度。
+窗口是滚动的 60 秒，计数随路由状态一起落库，重启后接着算。
+
 ## 状态持久化
 
 路由状态存在 `simplellmapi-state.db`（SQLite，单表单行，WAL 模式）：
 
-- 存什么：每个 key 的 rpm/rpd 计数、窗口剩余时间、冷却剩余、失败/成功计数、EWMA 延迟、是否停用
+- 存什么：每个 key 的 rpm/rpd/tpm 计数、窗口剩余时间、冷却剩余、失败/成功计数、EWMA 延迟、是否停用
 - 怎么写：内存里标脏，io 线程上 1 秒一次批量落盘，退出前再补一次；没有变化就不写
 - 怎么恢复：库里存的是"剩余时间"而不是绝对时间戳，所以系统时间被 NTP 调整也不会算错
 - 密钥只存 FNV-1a 指纹，不存明文
@@ -122,7 +144,7 @@ for chunk in stream:
 
 `SimpleLLMAPI-UI.exe [--port 8787]`，只做展示：
 
-- 左侧 provider 表：状态（正常 / 冷却 Ns / 停用 N 个密钥）、成功失败数、延迟、rpm/rpd 已用
+- 左侧 provider 表：状态（正常 / 冷却 Ns / 停用 N 个密钥）、成功失败数、延迟、rpm/rpd/tpm 已用
 - 右侧最近请求：时间、上游、模型、HTTP 状态、首字延迟
 - 底部延迟柱状图：绿色成功、红色失败，按峰值归一化
 - 顶部可一键复制 `http://127.0.0.1:8787/v1`
@@ -141,11 +163,12 @@ SimpleLLMAPI --version
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M3.5）
+## 已知限制（M3.6）
 
 - 流式响应结束即关连接（客户端无法判断 SSE 何时结束），普通 JSON 响应可复用连接
 - 持久化只覆盖路由状态，不存请求日志和响应内容
-- 只做了 rpm/rpd，没有 TPM（tokens/分钟）
+- TPM 的 prompt 估算把 JSON 结构也算进去了，短消息偏高（靠事后结算回正）；
+  流式没有 usage 时按字节折算，与真实用量有偏差
 - 不支持 HTTP 代理配置
 - 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟
 
