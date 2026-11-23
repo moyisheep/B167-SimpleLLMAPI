@@ -3,12 +3,14 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -19,6 +21,8 @@
 #include "config/config.h"
 #include "http/response.h"
 #include "http/server.h"
+#include "store/importer.h"
+#include "store/store.h"
 
 #ifndef SIMPLELLMAPI_VERSION
 #define SIMPLELLMAPI_VERSION "0.1.0"
@@ -52,6 +56,10 @@ void print_usage() {
         "用法:\n"
         "  SimpleLLMAPI [serve] [选项]    启动本地网关\n"
         "  SimpleLLMAPI doctor [选项]     检查配置并退出\n"
+        "  SimpleLLMAPI import --from <src.db> [--to <db>] [--dry-run]\n"
+        "                        把 FreeLLMAPI 的调用记录搬进本程序的库\n"
+        "  SimpleLLMAPI history [--days <n>] [--to <db>]\n"
+        "                        打印调用历史的聚合统计\n"
         "  SimpleLLMAPI --install-service [选项]    生成开机自启的服务定义\n"
         "  SimpleLLMAPI --uninstall-service         删除服务定义\n"
         "  SimpleLLMAPI --version         显示版本\n"
@@ -201,7 +209,11 @@ int main(int argc, char** argv) {
     std::string command     = "serve";
     std::string config_path;
     std::string log_level   = "info";
+    std::string import_from;
+    std::string import_to;
+    int         days        = 30;
     int         port        = 0;
+    bool        dry_run     = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -226,8 +238,24 @@ int main(int argc, char** argv) {
             log_level = argv[++i];
             continue;
         }
-        if (arg == "serve" || arg == "doctor") {
+        if (arg == "serve" || arg == "doctor" || arg == "import" || arg == "history") {
             command = arg;
+            continue;
+        }
+        if (arg == "--from" && i + 1 < argc) {
+            import_from = argv[++i];
+            continue;
+        }
+        if (arg == "--to" && i + 1 < argc) {
+            import_to = argv[++i];
+            continue;
+        }
+        if (arg == "--days" && i + 1 < argc) {
+            days = std::atoi(argv[++i]);
+            continue;
+        }
+        if (arg == "--dry-run") {
+            dry_run = true;
             continue;
         }
         if (arg == "--install-service") {
@@ -268,10 +296,105 @@ int main(int argc, char** argv) {
         return uninstall_service();
     }
 
+    const bool config_optional = (command == "import" || command == "history");
+
     if (!slapi::load_config(path, config, err)) {
-        LOG_ERROR("{}", err);
-        LOG_INFO("示例配置见 config/simplellmapi.example.toml");
-        return 1;
+        if (!config_optional || import_to.empty()) {
+            LOG_ERROR("{}", err);
+            LOG_INFO("示例配置见 config/simplellmapi.example.toml");
+            return 1;
+        }
+    }
+
+    if (command == "import" || command == "history") {
+        if (import_from.empty() && command == "import") {
+            std::fprintf(stderr, "缺 --from <freellmapi db>：指定原版库路径\n");
+            return 2;
+        }
+        std::string dst = import_to.empty() ? config.server.state_db : import_to;
+        if (dst.empty()) {
+            std::fprintf(stderr, "目标库未指定：用 --to <db>，或在配置里设 server.state_db\n");
+            return 2;
+        }
+
+        if (command == "import") {
+            const slapi::ImportStats st =
+                slapi::import_freellmapi(import_from, dst, dry_run);
+            std::printf("源库：%s\n目标库：%s%s\n", import_from.c_str(), dst.c_str(),
+                        dry_run ? "（dry-run，只统计不写）" : "");
+            std::printf("读取 %zu 行，%s %zu 行，已存在跳过 %zu 行，无法解析丢弃 %zu 行\n",
+                        st.read, dry_run ? "将写入" : "写入", st.inserted, st.skipped,
+                        st.ignored);
+            if (st.error.empty() && st.min_ts > 0) {
+                char from[32] = {0}, to[32] = {0};
+                std::tm tm_from{}, tm_to{};
+                const time_t t_from = static_cast<time_t>(st.min_ts);
+                const time_t t_to   = static_cast<time_t>(st.max_ts);
+#ifdef _WIN32
+                gmtime_s(&tm_from, &t_from);
+                gmtime_s(&tm_to, &t_to);
+#else
+                gmtime_r(&t_from, &tm_from);
+                gmtime_r(&t_to, &tm_to);
+#endif
+                std::strftime(from, sizeof(from), "%Y-%m-%d %H:%M", &tm_from);
+                std::strftime(to, sizeof(to), "%Y-%m-%d %H:%M", &tm_to);
+                std::printf("时间范围：%s ~ %s（UTC）\n", from, to);
+            }
+            if (!st.error.empty()) {
+                std::fprintf(stderr, "导入失败：%s\n", st.error.c_str());
+                return 1;
+            }
+            if (dry_run) std::printf("确认无误后去掉 --dry-run 再跑一次。\n");
+        } else {
+            slapi::StateStore store;
+            std::string open_err;
+            if (!store.open(dst, open_err)) {
+                std::fprintf(stderr, "打不开库 %s：%s\n", dst.c_str(), open_err.c_str());
+                return 1;
+            }
+            std::vector<slapi::HistoryDay>   daily;
+            std::vector<slapi::HistoryGroup> providers, models;
+            long long total = 0, ok = 0, fail = 0, tokens = 0;
+            std::string qerr;
+            if (!store.history_summary(days, daily, providers, models, total, ok, fail, tokens,
+                                       qerr)) {
+                std::fprintf(stderr, "读取失败：%s\n", qerr.c_str());
+                return 1;
+            }
+            std::printf("库：%s（最近 %d 天）\n", dst.c_str(), days);
+            std::printf("请求 %lld，成功 %lld，失败 %lld，tokens %lld\n\n", total, ok, fail,
+                        tokens);
+            if (!providers.empty()) {
+                std::printf("%-20s %10s %10s %10s %12s %10s\n", "provider", "请求", "成功", "失败",
+                            "tokens", "首字(ms)");
+                for (const auto& g : providers) {
+                    std::printf("%-20s %10lld %10lld %10lld %12lld %10.0f\n", g.name.c_str(),
+                                g.requests, g.ok, g.fail, g.tokens, g.avg_ttfb_ms);
+                }
+                std::printf("\n");
+            }
+            if (!models.empty()) {
+                std::printf("%-32s %10s %10s %10s %12s %10s\n", "model", "请求", "成功", "失败",
+                            "tokens", "首字(ms)");
+                for (const auto& g : models) {
+                    std::printf("%-32s %10lld %10lld %10lld %12lld %10.0f\n", g.name.c_str(),
+                                g.requests, g.ok, g.fail, g.tokens, g.avg_ttfb_ms);
+                }
+                std::printf("\n");
+            }
+            if (daily.empty()) {
+                std::printf("（这段时间没有记录）\n");
+            } else {
+                std::printf("%-12s %10s %10s %10s %12s\n", "日期", "请求", "成功", "失败",
+                            "tokens");
+                for (const auto& d : daily) {
+                    std::printf("%-12s %10lld %10lld %10lld %12lld\n", d.date.c_str(),
+                                d.requests, d.ok, d.requests - d.ok, d.tokens);
+                }
+            }
+        }
+        return 0;
     }
 
     if (port > 0) config.server.port = port;
