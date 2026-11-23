@@ -13,6 +13,7 @@
 | M2 | 多 provider 打分路由、密钥池、rpm/rpd 配额、429/5xx/401 冷却、首 token 前自动换家 | 完成 |
 | M2.5 | 路由状态 SQLite 持久化（配额计数、冷却、密钥停用跨重启） | 完成 |
 | M3 | 状态接口 `/api/stats` + wxWidgets 控制台（provider 表、最近请求、延迟曲线） | 完成（界面待 Windows 实测） |
+| M3.5 | 下游 keep-alive 连接复用、`Transfer-Encoding: chunked` 请求体 | 完成 |
 | M4 | 目录热更新、托盘/自启、发布打包 | 待做 |
 
 ## 两个可执行文件
@@ -140,10 +141,9 @@ SimpleLLMAPI --version
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M2.5）
+## 已知限制（M3.5）
 
-- 下游请求体不支持 `Transfer-Encoding: chunked`，返回 501（主流 SDK 都用 `Content-Length`）
-- 下游连接不复用，响应后关闭（SSE 本来也是长连接）
+- 流式响应结束即关连接（客户端无法判断 SSE 何时结束），普通 JSON 响应可复用连接
 - 持久化只覆盖路由状态，不存请求日志和响应内容
 - 只做了 rpm/rpd，没有 TPM（tokens/分钟）
 - 不支持 HTTP 代理配置
