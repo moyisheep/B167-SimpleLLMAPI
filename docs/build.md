@@ -229,3 +229,16 @@ mock 需要实现 `GET /v1/models`（返回 `{"object":"list","data":[{"id":"...
 | 下一轮（间隔到）无新增 | 不再打"自动发现"日志（日志条数不增长） |
 | 热重载把 `discover_models` 改 false | 之后不再有拉取日志 |
 | 自动发现与转发并发 | 拉取期间 chat 请求正常，`/api/stats` 的配额计数不归零 |
+
+## 服务定义自测（M4）
+
+Linux 上用临时 `HOME`（不污染真实目录）跑一遍：
+
+| 场景 | 期望 |
+|---|---|
+| `--install-service --config <toml>` | `~/.config/systemd/user/simplellmapi.service` 出现，`ExecStart` 是绝对 exe 路径 + 绝对配置路径 |
+| 重复执行 | 打印 `已覆盖`，内容随之更新（带 `--port` 就会写进 ExecStart） |
+| `systemd-analyze verify <unit>` | 无输出、退出码 0 |
+| `--uninstall-service` | 文件被删掉，并打印 `systemctl --user disable --now` |
+| 配置路径不存在 | 仍然能生成 unit（安装不该依赖配置合法） |
+| Windows | 不生成文件，打印 `schtasks /create ... /sc onlogon` 命令 |

@@ -19,7 +19,8 @@
 | M3.8 | 本机入口鉴权：`server.api_token`，Bearer / `x-api-key`，恒定时间比较 | 完成 |
 | M3.9 | 配置热重载：文件变了就地换 provider/配额/token，状态不丢 | 完成 |
 | M4 | 模型目录自动发现 | 完成 |
-| M4 | 托盘/自启、注册系统服务 | 待做 |
+| M4 | 开机自启/服务定义：Linux systemd user unit 完成，Windows 计划任务提示 | 部分完成 |
+| M4 | 托盘图标、Windows SCM 服务 | 待做（需要 Windows 侧编译验证） |
 
 ## 两个可执行文件
 
@@ -70,7 +71,7 @@ SimpleLLMAPI.exe serve      # 默认就是 serve
 ```
 
 ```
-INFO  SimpleLLMAPI 0.4.4 已启动
+INFO  SimpleLLMAPI 0.4.5 已启动
 INFO  API   : http://127.0.0.1:8787/v1
 INFO  鉴权  : 已启用（Bearer / x-api-key）      # 未配 api_token 时这行不出现
 INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
@@ -241,16 +242,54 @@ Linux 下也可以 `kill -HUP <pid>` 立刻触发（比等轮询快一点）。
 ```
 SimpleLLMAPI [serve] [--config <path>] [--port <n>] [--log-level trace|debug|info|warn|error]
 SimpleLLMAPI doctor
+SimpleLLMAPI --install-service [--config <path>] [--port <n>]
+SimpleLLMAPI --uninstall-service
 SimpleLLMAPI --version
 
 SimpleLLMAPI-UI [--port <n>] [--token <token>]
+```
+
+## 开机自启 / 后台服务
+
+### Linux（systemd user unit）
+
+```bash
+SimpleLLMAPI --install-service --config ~/.config/simplellmapi/simplellmapi.toml
+```
+
+会写 `~/.config/systemd/user/simplellmapi.service`（`ExecStart` 是当前的绝对可执行路径，
+带 `Restart=on-failure`），并打印启用命令：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now simplellmapi.service
+sudo loginctl enable-linger $USER     # 想让它在登录之前就跑，加这个
+journalctl --user -u simplellmapi -f  # 看日志
+```
+
+token 之类不该写进 unit 的变量，放 `~/.config/simplellmapi/service.env`（可选文件，
+`EnvironmentFile=-` 的形式，不存在会被忽略）：
+
+```
+SIMPLELLMAPI_TOKEN=sk-xxx
+```
+
+`--uninstall-service` 只删 unit 文件，停服务和取消注册的命令会一并打印出来。
+
+### Windows
+
+服务需要可执行文件实现 SCM 入口（响应 start/stop 控制码），否则 `sc create` 起来会报 1053。
+这一块还没做，`--install-service` 在 Windows 上会打印登录自启的计划任务命令：
+
+```
+schtasks /create /tn "SimpleLLMAPI" /tr "\"C:\path\SimpleLLMAPI.exe\" serve --config \"...\"" /sc onlogon
 ```
 
 ## 构建
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M4）
+## 已知限制（M4 部分完成）
 
 - 流式响应结束即关连接（客户端无法判断 SSE 何时结束），普通 JSON 响应可复用连接
 - 持久化只覆盖路由状态，不存请求日志和响应内容
@@ -261,6 +300,8 @@ SimpleLLMAPI-UI [--port <n>] [--token <token>]
 - 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟
 - 鉴权是"单 token 全放行"，没有多用户、权限分级和撤销列表
 - 热重载不换 `bind`/`port`/`state_db`；在飞请求的 token 结算落在旧路由器上
+- 自动发现的模型只加不减；某家 `/models` 不可用时不会自动下线它的模型
+- Windows 侧还没有 SCM 入口和托盘图标（`--install-service` 只给计划任务命令）
 
 ## 许可证
 
