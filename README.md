@@ -10,7 +10,7 @@
 |---|---|---|
 | M0 | 工程骨架、构建体系、`/healthz` | 完成 |
 | M1 | 下游 HTTP 服务、上游 curl multi、SSE 断点透传、`/v1/models`、`/v1/chat/completions`、`model=auto` | 完成 |
-| M2 | 多 provider 打分路由、密钥池、配额与冷却 | 待做 |
+| M2 | 多 provider 打分路由、密钥池、rpm/rpd 配额、429/5xx/401 冷却、首 token 前自动换家 | 完成 |
 | M3 | wxWidgets 控制台（当前 `SimpleLLMAPI-UI` 只是一个壳） | 待做 |
 | M4 | 目录热更新、托盘/自启、发布打包 | 待做 |
 
@@ -40,11 +40,15 @@ port = 8787
 [[provider]]
 name     = "groq"
 base_url = "https://api.groq.com/openai/v1"
-api_key  = "gsk_xxx"
 models   = ["llama-3.1-8b-instant"]
+api_keys = ["gsk_主key", "gsk_备用key"]   # 密钥池，自动轮换
+priority = 1        # 越小越优先（硬规则）
+weight   = 1.0      # 同优先级内按权重×配额×成功率×延迟打分
+rpm      = 30       # 每分钟上限，0 不限
+rpd      = 14000    # 每天上限，0 不限
 ```
 
-`api_key` 留空时会读环境变量 `SIMPLELLMAPI_GROQ_KEY`，避免把密钥写进文件。
+`api_keys` 不写时会读环境变量 `SIMPLELLMAPI_GROQ_KEY`；单值 `api_key` 仍然支持，会自动并入密钥池。
 
 ### 2. 启动
 
@@ -54,7 +58,7 @@ SimpleLLMAPI.exe serve      # 默认就是 serve
 ```
 
 ```
-INFO  SimpleLLMAPI 0.1.0 已启动
+INFO  SimpleLLMAPI 0.2.0 已启动
 INFO  API   : http://127.0.0.1:8787/v1
 INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
 ```
@@ -86,8 +90,16 @@ for chunk in stream:
 
 `model` 支持：
 
-- 具体模型名 —— 必须在某个 provider 的 `models` 里
-- `auto` —— 取第一个 provider 的第一个模型（M2 换成真正的打分路由）
+- 具体模型名 —— 命中多个 provider 时按 priority/score 排序，逐个尝试
+- `auto` —— 所有已配置模型都进候选池，最新鲜、最便宜的先试
+
+一次请求内的失败处理：
+
+- 401/403 → 该密钥停用 1 小时，换下一家
+- 429 → 指数退避（5s 起，封顶 300s），同时作用于 key 和 provider
+- 5xx / 连不上 → 退避重试；同一家连续 3 次失败整家冷却 30s
+- 其它 4xx（如 400） → 客户端问题，原样透传不重试；`auto` 模式下除外（换家，最多 4 次）
+- 已经向下游吐过内容就不再回退，只收尾
 
 ## 命令行
 
@@ -101,10 +113,12 @@ SimpleLLMAPI --version
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M1）
+## 已知限制（M2）
 
 - 下游请求体不支持 `Transfer-Encoding: chunked`，返回 501（主流 SDK 都用 `Content-Length`）
 - 下游连接不复用，响应后关闭（SSE 本来也是长连接）
+- 路由状态全在内存，重启后配额计数、冷却、密钥停用标记全部清零
+- 只做了 rpm/rpd，没有 TPM（tokens/分钟）
 - 不支持 HTTP 代理配置
 - 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟
 

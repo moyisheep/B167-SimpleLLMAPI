@@ -6,21 +6,46 @@
 # 也可以直接放在 exe 同级目录，或用 --config 指定。
 
 [server]
-bind             = "127.0.0.1"   # 只绑回环，Windows 不会弹防火墙
+bind             = "127.0.0.1"  # 只绑回环，Windows 不会弹防火墙
 port             = 8787
 max_header_bytes = 65536
 max_body_bytes   = 16777216
 
+# ---------------------------------------------------------------------------
 # 每个 [[provider]] 是一路上游。新增一家只要加一段，不用改代码。
+#
+# 路由顺序：priority 小的先上（硬规则）；同一 priority 内按
+# weight × 配额余量 × 历史成功率 × 延迟 打分排序。
+# 首选挂了（429/5xx/连不上）就自动换下一个候选，首 token 之后不再回退。
+# ---------------------------------------------------------------------------
+
 [[provider]]
 name     = "groq"
 base_url = "https://api.groq.com/openai/v1"
-api_key  = "gsk_替换成你的密钥"
 models   = ["llama-3.1-8b-instant"]
-# api_key 留空时会读环境变量 SIMPLELLMAPI_GROQ_KEY
+
+# 密钥池：同一家的多个 key 自动轮换，单个 key 被 401 停用不影响其他 key。
+api_keys = ["gsk_主key", "gsk_备用key"]
+
+weight   = 1.0   # 同级内的相对权重，越大越容易被选中
+priority = 1     # 越小越优先，主力配 1，兜底依次往后
+rpm      = 30    # 每分钟请求上限，0 表示不限（按 provider 官方限额填）
+rpd      = 14000 # 每天请求上限，0 表示不限
+# 不写 api_keys 时会读环境变量 SIMPLELLMAPI_GROQ_KEY
 
 [[provider]]
 name     = "cerebras"
 base_url = "https://api.cerebras.ai/v1"
 api_key  = "csk-替换成你的密钥"
 models   = ["llama3.1-8b"]
+priority = 2
+rpm      = 30
+rpd      = 14000
+
+[[provider]]
+name     = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+api_keys = ["sk-or-替换成你的密钥"]
+models   = ["meta-llama/llama-3.1-8b-instruct:free"]
+priority = 3
+rpm      = 20
