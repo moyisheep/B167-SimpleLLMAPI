@@ -23,6 +23,19 @@ public:
     void set_keep_alive(bool value) { keep_alive_ = value; }
     void set_on_done(DoneHandler handler) { on_done_ = std::move(handler); }
 
+    /// 下游积压超过高水位时回调 true，降到一半以下回调 false。
+    /// 上层拿它暂停上游，避免慢客户端把整条流都堆进内存。
+    void set_on_backpressure(std::function<void(bool)> handler) {
+        on_backpressure_ = std::move(handler);
+    }
+
+    /// 连接提前死掉（写失败）。用来取消已经没意义的上游请求，别白烧额度。
+    void set_on_closed(std::function<void()> handler) { on_closed_ = std::move(handler); }
+
+    /// 还没写出去的字节数，给诊断用。
+    std::size_t pending_bytes() const { return pending_bytes_; }
+    bool        backpressured() const { return backpressured_; }
+
     /// 一次性返回应答并关闭连接。
     void send_json(int status, std::string body);
 
@@ -45,10 +58,15 @@ private:
     void do_write();
     void finish();
     void close_socket();
+    void check_backpressure();
+    void notify_closed();
 
     asio::ip::tcp::socket  socket_;
     std::deque<std::string> outbox_;
     DoneHandler            on_done_;
+    std::function<void(bool)> on_backpressure_;
+    std::function<void()>     on_closed_;
+    std::size_t            pending_bytes_ = 0;
     bool writing_             = false;
     bool closed_              = false;
     bool headers_sent_        = false;
@@ -56,6 +74,8 @@ private:
     bool keep_alive_          = false;
     bool finish_when_drained_ = false;
     bool finished_            = false;
+    bool backpressured_       = false;
+    bool closed_notified_     = false;
 };
 
 } // namespace slapi

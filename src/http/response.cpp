@@ -7,6 +7,10 @@
 namespace slapi {
 namespace {
 
+/// 下游积压高/低水位。超过高水位就暂停上游，降到低水位再恢复。
+constexpr std::size_t kHighWater = 1u << 20;      // 1 MB
+constexpr std::size_t kLowWater  = kHighWater / 2;
+
 const char* reason_of(int status) {
     switch (status) {
         case 200: return "OK";
@@ -97,6 +101,7 @@ void Response::end_chunked() {
 
 void Response::close_now() {
     closed_ = true;
+    pending_bytes_ = 0;
     outbox_.clear();
     close_socket();
 }
@@ -104,8 +109,10 @@ void Response::close_now() {
 void Response::enqueue(std::string payload, bool last) {
     if (closed_) return;
     if (last) finish_when_drained_ = true;
+    pending_bytes_ += payload.size();
     outbox_.push_back(std::move(payload));
     do_write();
+    check_backpressure();
 }
 
 void Response::do_write() {
@@ -114,6 +121,16 @@ void Response::do_write() {
     if (outbox_.empty()) {
         if (finish_when_drained_) finish();
         return;
+    }
+
+    // 客户端读得慢时 outbox 会攒下很多小块。合成一次写可以减少 syscall，
+    // 也避免每块都要走一遍 async_write 的调度。
+    if (outbox_.size() > 1) {
+        std::string merged;
+        merged.reserve(pending_bytes_);
+        for (const std::string& piece : outbox_) merged.append(piece);
+        outbox_.clear();
+        outbox_.push_back(std::move(merged));
     }
 
     writing_ = true;
@@ -125,14 +142,41 @@ void Response::do_write() {
                           self->writing_ = false;
                           if (ec) {
                               LOG_DEBUG("下游写入失败：{}", ec.message());
-                              self->closed_ = true;
+                              self->closed_        = true;
+                              self->pending_bytes_ = 0;
                               self->outbox_.clear();
                               self->close_socket();
+                              self->notify_closed();
                               return;
                           }
-                          if (!self->outbox_.empty()) self->outbox_.pop_front();
+                          if (!self->outbox_.empty()) {
+                              self->pending_bytes_ -= self->outbox_.front().size();
+                              self->outbox_.pop_front();
+                          }
+                          self->check_backpressure();
                           self->do_write();
                       });
+}
+
+void Response::check_backpressure() {
+    if (!on_backpressure_) return;
+
+    if (!backpressured_ && pending_bytes_ > kHighWater) {
+        backpressured_ = true;
+        on_backpressure_(true);
+    } else if (backpressured_ && pending_bytes_ < kLowWater) {
+        backpressured_ = false;
+        on_backpressure_(false);
+    }
+}
+
+void Response::notify_closed() {
+    if (closed_notified_) return;
+    closed_notified_ = true;
+
+    auto handler = std::move(on_closed_);
+    on_closed_    = nullptr;
+    if (handler) handler();
 }
 
 /// 输出介质清空后的收尾：能复用就把 socket 原样交回去，否则关掉。
