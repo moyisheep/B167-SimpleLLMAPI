@@ -49,10 +49,11 @@ void Response::send_raw(int status, std::string_view content_type, std::string b
         "HTTP/1.1 {} {}\r\n"
         "Content-Type: {}\r\n"
         "Content-Length: {}\r\n"
-        "Connection: close\r\n"
+        "Connection: {}\r\n"
         "Server: SimpleLLMAPI\r\n"
         "\r\n",
-        status, reason_of(status), content_type, body.size());
+        status, reason_of(status), content_type, body.size(),
+        keep_alive_ ? "keep-alive" : "close");
     payload += body;
     enqueue(std::move(payload), true);
 }
@@ -61,6 +62,7 @@ void Response::begin_chunked(int status, std::string_view content_type) {
     if (closed_ || headers_sent_) return;
     headers_sent_ = true;
     chunked_      = true;
+    keep_alive_   = false;   // SSE 结束时刻客户端无从判断，只能关连接
 
     const std::string_view type =
         content_type.empty() ? std::string_view("text/event-stream; charset=utf-8") : content_type;
@@ -110,7 +112,7 @@ void Response::do_write() {
     if (writing_ || closed_) return;
 
     if (outbox_.empty()) {
-        if (finish_when_drained_) close_now();
+        if (finish_when_drained_) finish();
         return;
     }
 
@@ -131,6 +133,19 @@ void Response::do_write() {
                           if (!self->outbox_.empty()) self->outbox_.pop_front();
                           self->do_write();
                       });
+}
+
+/// 输出介质清空后的收尾：能复用就把 socket 原样交回去，否则关掉。
+void Response::finish() {
+    if (finished_) return;
+    finished_ = true;
+
+    const bool reusable = keep_alive_ && !chunked_ && !closed_;
+    if (!reusable) close_now();
+
+    auto handler = std::move(on_done_);
+    on_done_     = nullptr;
+    if (handler) handler(std::move(socket_), reusable);
 }
 
 void Response::close_socket() {

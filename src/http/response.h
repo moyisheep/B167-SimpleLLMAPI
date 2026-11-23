@@ -3,6 +3,7 @@
 #include <asio.hpp>
 
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -13,7 +14,14 @@ namespace slapi {
 /// 写失败（比如客户端提前断开）后自动进入 closed 状态，后续写入被静默丢弃。
 class Response : public std::enable_shared_from_this<Response> {
 public:
+    /// 响应彻底结束时调用：把 socket 交回调用方，reusable 表示能不能接着收下一个请求。
+    using DoneHandler = std::function<void(asio::ip::tcp::socket&& socket, bool reusable)>;
+
     explicit Response(asio::ip::tcp::socket socket);
+
+    /// 是否复用连接。流式响应会强制关闭（调用方无法判断 SSE 何时结束）。
+    void set_keep_alive(bool value) { keep_alive_ = value; }
+    void set_on_done(DoneHandler handler) { on_done_ = std::move(handler); }
 
     /// 一次性返回应答并关闭连接。
     void send_json(int status, std::string body);
@@ -35,15 +43,19 @@ public:
 private:
     void enqueue(std::string payload, bool last);
     void do_write();
+    void finish();
     void close_socket();
 
     asio::ip::tcp::socket  socket_;
     std::deque<std::string> outbox_;
+    DoneHandler            on_done_;
     bool writing_             = false;
     bool closed_              = false;
     bool headers_sent_        = false;
     bool chunked_             = false;
+    bool keep_alive_          = false;
     bool finish_when_drained_ = false;
+    bool finished_            = false;
 };
 
 } // namespace slapi
