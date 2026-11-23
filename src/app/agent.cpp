@@ -50,6 +50,7 @@ class ChatDispatch : public std::enable_shared_from_this<ChatDispatch> {
 public:
     ChatDispatch(std::shared_ptr<UpstreamEngine> upstream,
                  Router& router,
+                 Metrics& metrics,
                  std::vector<Candidate> candidates,
                  std::string body,
                  std::string requested_model,
@@ -57,6 +58,7 @@ public:
                  std::shared_ptr<Response> response)
         : upstream_(std::move(upstream)),
           router_(router),
+          metrics_(metrics),
           candidates_(std::move(candidates)),
           body_(std::move(body)),
           requested_model_(std::move(requested_model)),
@@ -75,6 +77,7 @@ private:
         if (exhausted) {
             if (!committed_) {
                 LOG_WARN("候选上游耗尽，共尝试 {} 次", attempts_);
+                metrics_.note_end(false);
                 if (last_error_status_ != 0) {
                     // 手上已有上游的真实错误，比笼统的 502 更有用。
                     response_->send_json(last_error_status_, last_error_body_);
@@ -82,7 +85,7 @@ private:
                     response_->send_json(502, proxy_error("所有候选上游都不可用"));
                 }
             } else {
-                // 已经向下游输出过内容，只能收尾。
+                // 已经向下游输出过内容，只能收尾（note_end 已在 commit 分支记过）。
                 response_->end_chunked();
             }
             return;
@@ -170,13 +173,21 @@ private:
     }
 
     void on_attempt_end(bool curl_ok, int status, std::string error) {
-        if (response_->closed()) return;
+        if (response_->closed()) {
+            // 客户端自己断了，这次请求不算成功。
+            metrics_.note_end(false);
+            return;
+        }
 
         if (committed_) {
             if (curl_ok) {
                 note_success();
+                track_attempt(status > 0 ? status : 200, true);
+                metrics_.note_end(true);
             } else {
                 router_.note_failure(current_, 0, true);
+                track_attempt(0, false);
+                metrics_.note_end(false);
                 LOG_WARN("{} 流式传输中断：{}", current_.provider_name, error);
             }
             response_->end_chunked();
@@ -185,6 +196,7 @@ private:
 
         if (!curl_ok) {
             router_.note_failure(current_, 0, true);
+            track_attempt(0, false);
             LOG_WARN("{} 连接失败：{}，换下一家", current_.provider_name, error);
             try_next();
             return;
@@ -195,6 +207,7 @@ private:
 
             if (retryable_status(effective)) {
                 router_.note_failure(current_, effective, false);
+                track_attempt(effective, false);
                 LOG_WARN("{} 返回 HTTP {}，换下一家", current_.provider_name, effective);
                 try_next();
                 return;
@@ -204,6 +217,7 @@ private:
                 // auto 模式下客户端没指定模型，"这家不认"很可能是 provider 差异而非请求本身有问题，
                 // 记下错误继续找下一家；次数由 kMaxAutoAttempts 封顶。
                 router_.note_failure(current_, effective, false);
+                track_attempt(effective, false);
                 last_error_status_ = effective;
                 last_error_body_   = error_buffer_;
                 LOG_WARN("auto: {} 返回 HTTP {}，换下一家", current_.provider_name, effective);
@@ -212,13 +226,27 @@ private:
             }
 
             // 指定了模型的客户端错误，原样透传，换谁都没意义。
+            track_attempt(effective, false);
+            metrics_.note_end(false);
             response_->send_json(effective, error_buffer_);
             return;
         }
 
         // 上游 2xx 但没有任何正文（例如 204）。
         note_success();
+        track_attempt(status > 0 ? status : 200, true);
+        metrics_.note_end(true);
         response_->send_json(status > 0 ? status : 200, "");
+    }
+
+    long elapsed_ms() const {
+        return static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     Clock::now() - started_)
+                                     .count());
+    }
+
+    void track_attempt(int status, bool ok) {
+        metrics_.note_attempt(current_.provider_name, current_.model, status, elapsed_ms(), ok);
     }
 
     void note_success() {
@@ -229,6 +257,7 @@ private:
 
     std::shared_ptr<UpstreamEngine> upstream_;
     Router&                         router_;
+    Metrics&                        metrics_;
     std::vector<Candidate>          candidates_;
     std::size_t                     index_ = 0;
     int                             seq_   = 0;
@@ -327,6 +356,14 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
         handle_health(std::move(response));
         return;
     }
+    if (path == "/api/stats") {
+        if (request.method != "GET") {
+            response->send_json(405, bad_request("只支持 GET"));
+            return;
+        }
+        handle_stats(request, std::move(response));
+        return;
+    }
     if (path == "/v1/models") {
         if (request.method != "GET") {
             response->send_json(405, bad_request("只支持 GET"));
@@ -347,7 +384,7 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
         response->send_json(
             200,
             fmt::format(
-                R"({{"name":"SimpleLLMAPI","version":"{}","endpoints":["/v1/models","/v1/chat/completions","/healthz"]}})",
+                R"({{"name":"SimpleLLMAPI","version":"{}","endpoints":["/v1/models","/v1/chat/completions","/api/stats","/healthz"]}})",
                 SIMPLELLMAPI_VERSION));
         return;
     }
@@ -413,10 +450,123 @@ void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> re
         return;
     }
 
+    metrics_.note_request();
+
     auto dispatcher = std::make_shared<ChatDispatch>(
-        upstream_, *router_, std::move(candidates), request.body, requested_model,
+        upstream_, *router_, metrics_, std::move(candidates), request.body, requested_model,
         requested_model.empty() || requested_model == "auto", std::move(response));
     dispatcher->start();
+}
+
+void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> response) {
+    const std::vector<ProviderInfo>          providers = router_->snapshot();
+    const std::unordered_map<std::string, ProviderMetric>& pmetrics = metrics_.providers();
+    const std::unordered_map<std::string, ModelMetric>&    mmetrics = metrics_.models();
+
+    const bool tsv = request.query().find("format=tsv") != std::string_view::npos;
+
+    if (tsv) {
+        // 给界面用的扁平格式：每段前面一个 # 标记，按行 split('\t') 即可。
+        std::string out;
+        out.reserve(512 + providers.size() * 96);
+
+        out += "#meta\n";
+        out += fmt::format("version\t{}\n", SIMPLELLMAPI_VERSION);
+        out += fmt::format("uptime_s\t{}\n", metrics_.uptime_seconds());
+        out += fmt::format("port\t{}\n", config_.server.port);
+        out += fmt::format("requests\t{}\n", metrics_.requests());
+        out += fmt::format("ok\t{}\n", metrics_.ok());
+        out += fmt::format("fail\t{}\n", metrics_.fail());
+
+        out += "#providers\n";
+        out += "name\tbase_url\tmodels\tkeys\tcooldown_s\tok\tfail\tlatency_ms\trpm_used\t"
+               "rpm_limit\trpd_used\trpd_limit\tdisabled_keys\n";
+        for (const ProviderInfo& p : providers) {
+            int ok_n = 0, fail_n = 0;
+            auto it = pmetrics.find(p.name);
+            if (it != pmetrics.end()) {
+                ok_n   = static_cast<int>(it->second.ok);
+                fail_n = static_cast<int>(it->second.fail);
+            }
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", p.name,
+                               p.base_url, p.model_count, p.key_count, p.cooldown_s, ok_n,
+                               fail_n, p.latency_ms, p.rpm_used, p.rpm_limit, p.rpd_used,
+                               p.rpd_limit, p.disabled_keys);
+        }
+
+        out += "#models\n";
+        out += "model\tcount\terr\tavg_ttfb_ms\n";
+        for (const auto& [name, m] : mmetrics) {
+            const long avg = m.ttfb_n > 0 ? m.ttfb_sum_ms / m.ttfb_n : 0;
+            out += fmt::format("{}\t{}\t{}\t{}\n", name, m.count, m.err, avg);
+        }
+
+        out += "#recent\n";
+        out += "epoch_s\tprovider\tmodel\tstatus\tttfb_ms\tok\n";
+        for (auto it = metrics_.recent().rbegin(); it != metrics_.recent().rend(); ++it) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\n", it->epoch_s, it->provider, it->model,
+                               it->status, it->ttfb_ms, it->ok ? 1 : 0);
+        }
+
+        response->send_raw(200, "text/tab-separated-values; charset=utf-8", std::move(out));
+        return;
+    }
+
+    std::string json;
+    json.reserve(768 + providers.size() * 160);
+    json += fmt::format(R"({{"version":"{}","uptime_s":{},"port":{},)", SIMPLELLMAPI_VERSION,
+                        metrics_.uptime_seconds(), config_.server.port);
+    json += fmt::format(R"("totals":{{"requests":{},"ok":{},"fail":{}}},)", metrics_.requests(),
+                        metrics_.ok(), metrics_.fail());
+
+    json += R"("providers":[)";
+    bool first = true;
+    for (const ProviderInfo& p : providers) {
+        if (!first) json += ",";
+        first = false;
+
+        int ok_n = 0, fail_n = 0;
+        auto it = pmetrics.find(p.name);
+        if (it != pmetrics.end()) {
+            ok_n   = static_cast<int>(it->second.ok);
+            fail_n = static_cast<int>(it->second.fail);
+        }
+
+        json += fmt::format(
+            R"({{"name":"{}","base_url":"{}","models":{},"keys":{},"cooldown_s":{},)"
+            R"("ok":{},"fail":{},"latency_ms":{},"has_latency":{},)"
+            R"("rpm_used":{},"rpm_limit":{},"rpd_used":{},"rpd_limit":{},)"
+            R"("disabled_keys":{}}})",
+            json_escape(p.name), json_escape(p.base_url), p.model_count, p.key_count,
+            p.cooldown_s, ok_n, fail_n, p.latency_ms, p.has_latency, p.rpm_used, p.rpm_limit,
+            p.rpd_used, p.rpd_limit, p.disabled_keys);
+    }
+    json += "],";
+
+    json += R"("models":[)";
+    first = true;
+    for (const auto& [name, m] : mmetrics) {
+        if (!first) json += ",";
+        first = false;
+        const long avg = m.ttfb_n > 0 ? m.ttfb_sum_ms / m.ttfb_n : 0;
+        json += fmt::format(R"({{"model":"{}","count":{},"err":{},"avg_ttfb_ms":{}}})",
+                            json_escape(name), m.count, m.err, avg);
+    }
+    json += "],";
+
+    json += R"("recent":[)";
+    first = true;
+    for (auto it = metrics_.recent().rbegin(); it != metrics_.recent().rend(); ++it) {
+        if (!first) json += ",";
+        first = false;
+        json += fmt::format(
+            R"({{"ts":{},"provider":"{}","model":"{}","status":{},"ttfb_ms":{},"ok":{}}})",
+            it->epoch_s, json_escape(it->provider), json_escape(it->model), it->status,
+            it->ttfb_ms, it->ok ? "true" : "false");
+    }
+    json += "]}";
+
+    response->send_json(200, std::move(json));
 }
 
 } // namespace slapi

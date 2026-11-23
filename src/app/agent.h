@@ -4,6 +4,7 @@
 
 #include <memory>
 
+#include "app/metrics.h"
 #include "config/config.h"
 #include "http/request.h"
 #include "route/router.h"
@@ -29,6 +30,7 @@ public:
 private:
     void handle_health(std::shared_ptr<Response> response);
     void handle_models(std::shared_ptr<Response> response);
+    void handle_stats(const HttpRequest& request, std::shared_ptr<Response> response);
     void handle_chat(const HttpRequest& request, std::shared_ptr<Response> response);
 
     void schedule_flush();
@@ -40,6 +42,7 @@ private:
     std::shared_ptr<UpstreamEngine> upstream_;
     StateStore                      store_;
     asio::steady_timer              flush_timer_;
+    Metrics                         metrics_;
     bool                            persist_enabled_ = false;
     bool                            shut_down_       = false;
 };

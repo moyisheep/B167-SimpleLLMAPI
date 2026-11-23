@@ -397,4 +397,54 @@ std::size_t Router::restore_state(std::string_view data) {
     return restored;
 }
 
+std::vector<ProviderInfo> Router::snapshot() {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const Clock::time_point now = Clock::now();
+    std::vector<ProviderInfo> out;
+    out.reserve(providers_.size());
+
+    for (ProviderState& provider : providers_) {
+        const ProviderConfig& cfg = *provider.config;
+
+        ProviderInfo info;
+        info.name        = cfg.name;
+        info.base_url    = cfg.base_url;
+        info.model_count = cfg.models.size();
+        info.key_count   = provider.keys.size();
+        info.rpm_limit   = cfg.rpm > 0 ? cfg.rpm * static_cast<int>(provider.keys.size()) : 0;
+        info.rpd_limit   = cfg.rpd > 0 ? cfg.rpd * static_cast<int>(provider.keys.size()) : 0;
+
+        const auto cd = remaining_ms(provider.cooldown_until, now);
+        info.cooldown_s = static_cast<int>((cd.count() + 999) / 1000);
+
+        double latency_sum = 0.0;
+        int    latency_n   = 0;
+
+        for (KeyState& key : provider.keys) {
+            refresh_window(key, now);
+
+            info.rpm_used += key.minute_requests;
+            info.rpd_used += key.day_requests;
+            info.successes += static_cast<int>(key.successes);
+            info.fails += static_cast<int>(key.fails);
+            if (key.disabled) ++info.disabled_keys;
+
+            if (key.has_latency) {
+                latency_sum += key.latency_ms;
+                ++latency_n;
+            }
+        }
+
+        if (latency_n > 0) {
+            info.has_latency = true;
+            info.latency_ms  = static_cast<int>(latency_sum / latency_n);
+        }
+
+        out.push_back(std::move(info));
+    }
+
+    return out;
+}
+
 } // namespace slapi

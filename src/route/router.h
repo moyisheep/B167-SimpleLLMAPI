@@ -27,6 +27,24 @@ struct Candidate {
     unsigned long long last_used_seq = 0;
 };
 
+/// provider 的对外快照，只读，给 /api/stats 用。
+struct ProviderInfo {
+    std::string name;
+    std::string base_url;
+    std::size_t model_count   = 0;
+    std::size_t key_count     = 0;
+    int         cooldown_s    = 0;
+    int         disabled_keys = 0;
+    int         latency_ms    = 0;
+    bool        has_latency   = false;
+    int         rpm_used      = 0;
+    int         rpm_limit     = 0;
+    int         rpd_used      = 0;
+    int         rpd_limit     = 0;
+    int         successes     = 0;
+    int         fails         = 0;
+};
+
 /// 打分路由：
 ///   score = weight × 配额余量 × 成功率 × 首字延迟因子
 /// 冷却中的 provider / 密钥直接排除。
@@ -56,6 +74,9 @@ public:
     /// 有状态变化、还没落盘。
     bool dirty() const { return dirty_.load(std::memory_order_relaxed); }
     void clear_dirty() { dirty_.store(false, std::memory_order_relaxed); }
+
+    /// 当前 provider 状态快照（会顺带滚动过期窗口）。
+    std::vector<ProviderInfo> snapshot();
 
 private:
     struct KeyState {
