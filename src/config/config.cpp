@@ -90,6 +90,16 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
         return false;
     }
 
+    out.server.state_db = root["server"]["state_db"].value_or(std::string{});
+    if (out.server.state_db == "off" || out.server.state_db == "-") {
+        out.server.state_db.clear();   // 显式关闭持久化
+    } else if (out.server.state_db.empty()) {
+        // 默认和配置文件放一起，卸载/迁移时不会残留到系统目录。
+        std::filesystem::path parent = path.parent_path();
+        if (parent.empty()) parent = ".";
+        out.server.state_db = (parent / "simplellmapi-state.db").string();
+    }
+
     if (const toml::array* providers = root["provider"].as_array()) {
         for (const toml::node& node : *providers) {
             const toml::table* table = node.as_table();

@@ -12,6 +12,8 @@ struct ServerConfig {
     int         port       = 8787;
     std::size_t max_header = 64 * 1024;
     std::size_t max_body   = 16 * 1024 * 1024;
+    /// 路由状态库（SQLite）。空值表示不持久化，由 load_config 填默认路径。
+    std::string state_db;
 };
 
 struct ProviderConfig {
