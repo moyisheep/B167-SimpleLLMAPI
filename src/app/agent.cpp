@@ -9,6 +9,7 @@
 
 #include "common/json.h"
 #include "common/log.h"
+#include "common/tokens.h"
 #include "http/response.h"
 #include "proxy/upstream.h"
 
@@ -24,6 +25,10 @@ using Clock = std::chrono::steady_clock;
 constexpr std::size_t kMaxErrorBody = 256 * 1024;
 /// auto 模式下最多试几家：4xx 也换家，但必须封顶，否则一轮请求可能串遍所有 provider。
 constexpr int kMaxAutoAttempts = 4;
+/// 客户端没写 max_tokens 时，为输出预留多少 token 额度。结算时会按实际用量退还。
+constexpr std::size_t kDefaultOutputReserve = 256;
+/// 用来解析 usage 的滚动尾窗口：SSE 的 usage 帧在最后，只需留最后一小段。
+constexpr std::size_t kUsageTailMax = 4096;
 
 std::string error_json(std::string_view message, std::string_view type) {
     return fmt::format(R"({{"error":{{"message":"{}","type":"{}"}}}})",
@@ -55,6 +60,8 @@ public:
                  std::string body,
                  std::string requested_model,
                  bool auto_mode,
+                 std::size_t prompt_est,
+                 std::size_t output_reserve,
                  std::shared_ptr<Response> response)
         : upstream_(std::move(upstream)),
           router_(router),
@@ -63,6 +70,8 @@ public:
           body_(std::move(body)),
           requested_model_(std::move(requested_model)),
           auto_mode_(auto_mode),
+          prompt_est_(prompt_est),
+          output_reserve_(output_reserve),
           response_(std::move(response)) {}
 
     void start() { try_next(); }
@@ -75,6 +84,7 @@ private:
                                (auto_mode_ && attempts_ >= kMaxAutoAttempts);
 
         if (exhausted) {
+            finish_usage(committed_);   // 防御：正常路径每次尝试结束都已结算
             if (!committed_) {
                 LOG_WARN("候选上游耗尽，共尝试 {} 次", attempts_);
                 metrics_.note_end(false);
@@ -104,6 +114,14 @@ private:
         started_       = Clock::now();
 
         router_.note_quota_consumed(current_);
+
+        // token 额度同样要先占住：否则几十个并发请求会同时看到"还剩很多"，
+        // 一起冲过 tpm 上限。真实用量在请求结束时就地结算。
+        reserved_tokens_ = router_.reserve_tokens(
+            current_, static_cast<long long>(prompt_est_ + output_reserve_));
+        reserved_active_  = true;
+        written_bytes_    = 0;
+        usage_tail_.clear();
 
         std::string body = body_;
         if (current_.model != requested_model_) {
@@ -148,6 +166,8 @@ private:
 
             if (self_ref->committed_) {
                 self_ref->response_->write_chunk(chunk);
+                self_ref->written_bytes_ += chunk.size();
+                self_ref->append_usage_tail(chunk);
             } else if (self_ref->pending_error_) {
                 if (self_ref->error_buffer_.size() + chunk.size() <= kMaxErrorBody) {
                     self_ref->error_buffer_ += chunk;
@@ -174,12 +194,14 @@ private:
 
     void on_attempt_end(bool curl_ok, int status, std::string error) {
         if (response_->closed()) {
-            // 客户端自己断了，这次请求不算成功。
+            // 客户端自己断了，这次请求不算成功；token 按已经写出去的部分结算。
+            finish_usage(committed_);
             metrics_.note_end(false);
             return;
         }
 
         if (committed_) {
+            finish_usage(true);
             if (curl_ok) {
                 note_success();
                 track_attempt(status > 0 ? status : 200, true);
@@ -195,6 +217,7 @@ private:
         }
 
         if (!curl_ok) {
+            finish_usage(false);
             router_.note_failure(current_, 0, true);
             track_attempt(0, false);
             LOG_WARN("{} 连接失败：{}，换下一家", current_.provider_name, error);
@@ -203,6 +226,7 @@ private:
         }
 
         if (pending_error_) {
+            finish_usage(false);
             const int effective = pending_status_ > 0 ? pending_status_ : status;
 
             if (retryable_status(effective)) {
@@ -233,6 +257,7 @@ private:
         }
 
         // 上游 2xx 但没有任何正文（例如 204）。
+        finish_usage(false);
         note_success();
         track_attempt(status > 0 ? status : 200, true);
         metrics_.note_end(true);
@@ -253,6 +278,41 @@ private:
         const auto ttfb = std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now() - started_);
         router_.note_success(current_, ttfb);
+    }
+
+    /// SSE 尾部只保留最后几 KB：usage 帧一定在流的末尾，前面的大段 delta 不必留。
+    void append_usage_tail(const std::string& chunk) {
+        usage_tail_ += chunk;
+        if (usage_tail_.size() > kUsageTailMax * 2) {
+            usage_tail_.erase(0, usage_tail_.size() - kUsageTailMax);
+        }
+    }
+
+    /// 结算这次尝试占用的 token 额度。
+    /// committed_output 为 true 表示已经向下游输出过内容，按 usage 或字节折算算实际用量；
+    /// 为 false 表示这条上游根本没成功（4xx/5xx、连不上），token 额度全额退还——
+    /// 错响应几乎不消耗上游 token，扣着不放会让账号白白"少额度一分钟"。
+    void finish_usage(bool committed_output) {
+        if (!reserved_active_) return;
+        reserved_active_ = false;
+
+        if (!committed_output) {
+            router_.settle_tokens(current_, reserved_tokens_, 0);
+            return;
+        }
+
+        long prompt = 0, completion = 0;
+        if (parse_usage_tokens(usage_tail_, prompt, completion)) {
+            metrics_.note_tokens(prompt, completion);
+            router_.settle_tokens(current_, reserved_tokens_, prompt + completion);
+            return;
+        }
+
+        // 没有 usage（多数免费端点流式不带）：prompt 用估算，输出按写出的字节折算。
+        completion = tokens_from_stream_bytes(written_bytes_);
+        const long prompt_final = static_cast<long>(prompt_est_);
+        metrics_.note_tokens(prompt_final, completion);
+        router_.settle_tokens(current_, reserved_tokens_, prompt_final + completion);
     }
 
     std::shared_ptr<UpstreamEngine> upstream_;
@@ -277,6 +337,13 @@ private:
     bool                auto_mode_        = false;
     std::shared_ptr<Response> response_;
     Clock::time_point   started_{};
+
+    std::size_t         prompt_est_     = 0;
+    std::size_t         output_reserve_ = kDefaultOutputReserve;
+    long long           reserved_tokens_ = 0;
+    bool                reserved_active_ = false;
+    std::size_t         written_bytes_   = 0;
+    std::string         usage_tail_;
 };
 
 } // namespace
@@ -425,7 +492,13 @@ void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> re
         return;
     }
 
-    std::vector<Candidate> candidates = router_->candidates_for(requested_model);
+    // token 预检只看 prompt 段：输出预留是"先占后还"，
+    // 拿它当过滤条件会把 tpm 小的账号一刀切成"永远没额度"。
+    const std::size_t prompt_est     = estimate_prompt_tokens(request.body);
+    const std::size_t output_reserve = estimate_output_tokens(request.body, kDefaultOutputReserve);
+
+    std::vector<Candidate> candidates =
+        router_->candidates_for(requested_model, prompt_est);
     if (candidates.empty()) {
         const bool is_auto = requested_model.empty() || requested_model == "auto";
         if (!is_auto) {
@@ -454,7 +527,8 @@ void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> re
 
     auto dispatcher = std::make_shared<ChatDispatch>(
         upstream_, *router_, metrics_, std::move(candidates), request.body, requested_model,
-        requested_model.empty() || requested_model == "auto", std::move(response));
+        requested_model.empty() || requested_model == "auto", prompt_est, output_reserve,
+        std::move(response));
     dispatcher->start();
 }
 
@@ -477,10 +551,11 @@ void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> r
         out += fmt::format("requests\t{}\n", metrics_.requests());
         out += fmt::format("ok\t{}\n", metrics_.ok());
         out += fmt::format("fail\t{}\n", metrics_.fail());
+        out += fmt::format("tokens\t{}\n", metrics_.tokens_total());
 
         out += "#providers\n";
         out += "name\tbase_url\tmodels\tkeys\tcooldown_s\tok\tfail\tlatency_ms\trpm_used\t"
-               "rpm_limit\trpd_used\trpd_limit\tdisabled_keys\n";
+               "rpm_limit\trpd_used\trpd_limit\tdisabled_keys\ttpm_used\ttpm_limit\n";
         for (const ProviderInfo& p : providers) {
             int ok_n = 0, fail_n = 0;
             auto it = pmetrics.find(p.name);
@@ -488,10 +563,10 @@ void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> r
                 ok_n   = static_cast<int>(it->second.ok);
                 fail_n = static_cast<int>(it->second.fail);
             }
-            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", p.name,
-                               p.base_url, p.model_count, p.key_count, p.cooldown_s, ok_n,
-                               fail_n, p.latency_ms, p.rpm_used, p.rpm_limit, p.rpd_used,
-                               p.rpd_limit, p.disabled_keys);
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                               p.name, p.base_url, p.model_count, p.key_count, p.cooldown_s,
+                               ok_n, fail_n, p.latency_ms, p.rpm_used, p.rpm_limit, p.rpd_used,
+                               p.rpd_limit, p.disabled_keys, p.tpm_used, p.tpm_limit);
         }
 
         out += "#models\n";
@@ -516,8 +591,8 @@ void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> r
     json.reserve(768 + providers.size() * 160);
     json += fmt::format(R"({{"version":"{}","uptime_s":{},"port":{},)", SIMPLELLMAPI_VERSION,
                         metrics_.uptime_seconds(), config_.server.port);
-    json += fmt::format(R"("totals":{{"requests":{},"ok":{},"fail":{}}},)", metrics_.requests(),
-                        metrics_.ok(), metrics_.fail());
+    json += fmt::format(R"("totals":{{"requests":{},"ok":{},"fail":{},"tokens":{}}},)", metrics_.requests(),
+                        metrics_.ok(), metrics_.fail(), metrics_.tokens_total());
 
     json += R"("providers":[)";
     bool first = true;
@@ -536,10 +611,11 @@ void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> r
             R"({{"name":"{}","base_url":"{}","models":{},"keys":{},"cooldown_s":{},)"
             R"("ok":{},"fail":{},"latency_ms":{},"has_latency":{},)"
             R"("rpm_used":{},"rpm_limit":{},"rpd_used":{},"rpd_limit":{},)"
+            R"("tpm_used":{},"tpm_limit":{},)"
             R"("disabled_keys":{}}})",
             json_escape(p.name), json_escape(p.base_url), p.model_count, p.key_count,
             p.cooldown_s, ok_n, fail_n, p.latency_ms, p.has_latency, p.rpm_used, p.rpm_limit,
-            p.rpd_used, p.rpd_limit, p.disabled_keys);
+            p.rpd_used, p.rpd_limit, p.tpm_used, p.tpm_limit, p.disabled_keys);
     }
     json += "],";
 

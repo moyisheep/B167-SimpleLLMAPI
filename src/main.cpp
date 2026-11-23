@@ -126,6 +126,7 @@ int main(int argc, char** argv) {
                         provider.weight, provider.priority);
             if (provider.rpm > 0) std::printf(", rpm %d", provider.rpm);
             if (provider.rpd > 0) std::printf(", rpd %d", provider.rpd);
+            if (provider.tpm > 0) std::printf(", tpm %d", provider.tpm);
             std::printf(")\n");
         }
         return 0;

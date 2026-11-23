@@ -88,6 +88,7 @@ void Router::refresh_window(KeyState& key, Clock::time_point now) const {
         now - key.minute_start >= kWindowMinute) {
         key.minute_start    = now;
         key.minute_requests = 0;
+        key.minute_tokens   = 0;
     }
     if (key.day_start.time_since_epoch().count() == 0 || now - key.day_start >= kWindowDay) {
         key.day_start    = now;
@@ -95,7 +96,8 @@ void Router::refresh_window(KeyState& key, Clock::time_point now) const {
     }
 }
 
-double Router::quota_ratio(const ProviderState& provider, const KeyState& key) const {
+double Router::quota_ratio(const ProviderState& provider, const KeyState& key,
+                          std::size_t tokens_hint) const {
     const ProviderConfig& cfg = *provider.config;
 
     double ratio = 1.0;
@@ -107,6 +109,14 @@ double Router::quota_ratio(const ProviderState& provider, const KeyState& key) c
     if (cfg.rpd > 0) {
         const double left = static_cast<double>(cfg.rpd - key.day_requests) /
                             static_cast<double>(cfg.rpd);
+        ratio = std::min(ratio, std::max(0.0, left));
+    }
+    if (cfg.tpm > 0) {
+        // 只看 prompt 段：剩下的额度连 prompt 都装不下，才算这家没额度。
+        const double used = static_cast<double>(key.minute_tokens) +
+                            static_cast<double>(tokens_hint);
+        const double left = (static_cast<double>(cfg.tpm) - used) /
+                            static_cast<double>(cfg.tpm);
         ratio = std::min(ratio, std::max(0.0, left));
     }
     return ratio;
@@ -124,7 +134,7 @@ double Router::quality(const KeyState& key) const {
     return success_rate * latency_factor;
 }
 
-std::vector<Candidate> Router::candidates_for(const std::string& model) {
+std::vector<Candidate> Router::candidates_for(const std::string& model, std::size_t tokens_hint) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     const Clock::time_point now = Clock::now();
@@ -157,8 +167,11 @@ std::vector<Candidate> Router::candidates_for(const std::string& model) {
 
             refresh_window(key, now);
 
-            const double ratio = quota_ratio(provider, key);
-            if (ratio <= 0.0) continue;
+            const double ratio = quota_ratio(provider, key, tokens_hint);
+            if (ratio <= 0.0) {
+                LOG_DEBUG("跳过 {}：配额耗尽（rpm/rpd/tpm）", cfg.name);
+                continue;
+            }
 
             const double base = cfg.weight * ratio * quality(key);
 
@@ -210,6 +223,51 @@ void Router::note_quota_consumed(const Candidate& candidate) {
     ++key.minute_requests;
     ++key.day_requests;
     key.last_used_seq = ++seq_;
+    dirty_.store(true, std::memory_order_relaxed);
+}
+
+long long Router::reserve_tokens(const Candidate& candidate, long long tokens) {
+    if (tokens <= 0) return 0;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (candidate.provider_index >= providers_.size()) return 0;
+
+    ProviderState& provider = providers_[candidate.provider_index];
+    if (candidate.key_index >= provider.keys.size()) return 0;
+
+    KeyState& key = provider.keys[candidate.key_index];
+    refresh_window(key, Clock::now());
+
+    const int tpm = provider.config->tpm;
+    if (tpm > 0) {
+        const long long cap = std::max<long long>(tpm / 4, 1);
+        if (tokens > cap) tokens = cap;
+    }
+
+    key.minute_tokens += tokens;
+    dirty_.store(true, std::memory_order_relaxed);
+    return tokens;
+}
+
+void Router::settle_tokens(const Candidate& candidate, long long reserved, long long actual) {
+    if (reserved == 0 && actual == 0) return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (candidate.provider_index >= providers_.size()) return;
+
+    ProviderState& provider = providers_[candidate.provider_index];
+    if (candidate.key_index >= provider.keys.size()) return;
+
+    KeyState& key = provider.keys[candidate.key_index];
+
+    // 窗口可能已经滚过去了。滚动后旧的"预留"作废，但实际消耗确实发生过，
+    // 就把它直接记到新窗口里，别漏计。
+    const auto before = key.minute_start;
+    refresh_window(key, Clock::now());
+    const bool rolled = key.minute_start != before;
+
+    key.minute_tokens += rolled ? actual : (actual - reserved);
+    if (key.minute_tokens < 0) key.minute_tokens = 0;
     dirty_.store(true, std::memory_order_relaxed);
 }
 
@@ -287,7 +345,7 @@ std::string Router::serialize_state() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     const Clock::time_point now = Clock::now();
-    std::string out = "v1\n";
+    std::string out = "v2\n";
 
     for (const ProviderState& provider : providers_) {
         out += fmt::format("P\t{}\t{}\t{}\n", provider.config->name,
@@ -299,12 +357,12 @@ std::string Router::serialize_state() const {
             const auto day_remain    = remaining_ms(key.day_start + kWindowDay, now);
 
             out += fmt::format(
-                "K\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1f}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "K\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1f}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 provider.config->name, key_fingerprint(key.key),
                 remaining_ms(key.cooldown_until, now).count(), key.failures, key.successes,
                 key.fails, key.latency_ms, key.has_latency ? 1 : 0, key.disabled ? 1 : 0,
                 key.minute_requests, minute_remain.count(), key.day_requests,
-                day_remain.count(), key.last_used_seq);
+                day_remain.count(), key.last_used_seq, key.minute_tokens);
         }
     }
 
@@ -315,10 +373,17 @@ std::size_t Router::restore_state(std::string_view data) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     const std::size_t newline = data.find('\n');
-    if (newline == std::string_view::npos || data.substr(0, newline) != "v1") {
-        LOG_WARN("状态快照版本不认识，已忽略");
+    if (newline == std::string_view::npos) {
+        LOG_WARN("状态快照格式不认识，已忽略");
         return 0;
     }
+    const std::string_view version = data.substr(0, newline);
+    // v1 没有 token 列，兼容旧库；v2 多一列 minute_tokens。
+    if (version != "v1" && version != "v2") {
+        LOG_WARN("状态快照版本不认识（{}），已忽略", version);
+        return 0;
+    }
+    const bool has_tokens = version == "v2";
 
     const Clock::time_point now = Clock::now();
 
@@ -351,7 +416,6 @@ std::size_t Router::restore_state(std::string_view data) {
         }
 
         if (f[0] != "K" || f.size() < 15) continue;
-
         KeyState* target = nullptr;
         for (KeyState& key : provider.keys) {
             if (key_fingerprint(key.key) == f[2]) {
@@ -391,6 +455,11 @@ std::size_t Router::restore_state(std::string_view data) {
         target->last_used_seq       = static_cast<unsigned long long>(last_seq);
         if (target->last_used_seq > seq_) seq_ = target->last_used_seq;
 
+        if (has_tokens && f.size() >= 16) {
+            const std::int64_t tokens = to_i64(f[15]);
+            target->minute_tokens     = tokens > 0 ? tokens : 0;
+        }
+
         ++restored;
     }
 
@@ -414,6 +483,7 @@ std::vector<ProviderInfo> Router::snapshot() {
         info.key_count   = provider.keys.size();
         info.rpm_limit   = cfg.rpm > 0 ? cfg.rpm * static_cast<int>(provider.keys.size()) : 0;
         info.rpd_limit   = cfg.rpd > 0 ? cfg.rpd * static_cast<int>(provider.keys.size()) : 0;
+        info.tpm_limit   = cfg.tpm > 0 ? cfg.tpm * static_cast<int>(provider.keys.size()) : 0;
 
         const auto cd = remaining_ms(provider.cooldown_until, now);
         info.cooldown_s = static_cast<int>((cd.count() + 999) / 1000);
@@ -426,6 +496,7 @@ std::vector<ProviderInfo> Router::snapshot() {
 
             info.rpm_used += key.minute_requests;
             info.rpd_used += key.day_requests;
+            info.tpm_used += static_cast<int>(key.minute_tokens);
             info.successes += static_cast<int>(key.successes);
             info.fails += static_cast<int>(key.fails);
             if (key.disabled) ++info.disabled_keys;

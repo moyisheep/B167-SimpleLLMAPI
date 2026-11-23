@@ -75,9 +75,18 @@ public:
         }
     }
 
+    /// 累计 token 用量（成功请求结算时调用，估算值也计入）。
+    void note_tokens(long prompt, long completion) {
+        if (prompt > 0) tokens_prompt_ += prompt;
+        if (completion > 0) tokens_completion_ += completion;
+    }
+
     long requests() const { return requests_; }
     long ok() const { return ok_; }
     long fail() const { return fail_; }
+    long tokens_prompt() const { return tokens_prompt_; }
+    long tokens_completion() const { return tokens_completion_; }
+    long tokens_total() const { return tokens_prompt_ + tokens_completion_; }
 
     const std::unordered_map<std::string, ProviderMetric>& providers() const { return providers_; }
     const std::unordered_map<std::string, ModelMetric>&    models() const { return models_; }
@@ -96,6 +105,8 @@ private:
     long                                  requests_ = 0;
     long                                  ok_       = 0;
     long                                  fail_     = 0;
+    long                                  tokens_prompt_     = 0;
+    long                                  tokens_completion_ = 0;
     std::unordered_map<std::string, ProviderMetric> providers_;
     std::unordered_map<std::string, ModelMetric>    models_;
     std::deque<RecentRequest>                       recent_;
