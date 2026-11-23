@@ -36,7 +36,9 @@ enum class HttpParse {
     UnsupportedTransfer,
 };
 
-/// 从累积缓冲区解析一个完整请求。不消费缓冲区，调用方按 Ok 后自行处理。
-HttpParse parse_request(std::string_view buffer, const HttpLimits& limits, HttpRequest& out);
+/// 从累积缓冲区解析一个完整请求。不消费缓冲区；Ok 时 consumed 给出该请求
+/// 占据的字节数（含头、体），调用方可据此裁剪缓冲区以支持 keep-alive/pipeline。
+HttpParse parse_request(std::string_view buffer, const HttpLimits& limits, HttpRequest& out,
+                        std::size_t& consumed);
 
 } // namespace slapi

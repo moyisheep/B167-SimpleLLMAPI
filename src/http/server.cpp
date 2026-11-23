@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <string>
 
 #include "common/json.h"
 #include "common/log.h"
@@ -10,6 +11,15 @@
 namespace slapi {
 namespace {
 
+std::string lower_ascii(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (const char c : in) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
 class Session : public std::enable_shared_from_this<Session> {
 public:
     Session(asio::ip::tcp::socket socket, HttpLimits limits, HttpServer::Handler handler)
@@ -17,50 +27,73 @@ public:
           limits_(limits),
           handler_(std::move(handler)) {}
 
-    void start() { do_read(); }
+    void start() { process(); }
 
 private:
+    /// 先看缓冲区里有没有已经完整的请求（keep-alive 的第二个请求可能早就到了），
+    /// 不够才继续读 socket。
+    void process() {
+        if (!socket_.is_open()) return;
+
+        HttpRequest request;
+        std::size_t consumed = 0;
+
+        switch (parse_request(buffer_, limits_, request, consumed)) {
+            case HttpParse::NeedMore:
+                if (buffer_.size() > limits_.max_header_bytes + limits_.max_body_bytes) {
+                    finish_error(413, "请求过大");
+                    return;
+                }
+                do_read();
+                return;
+
+            case HttpParse::Ok:
+                buffer_.erase(0, consumed);
+                dispatch(std::move(request));
+                return;
+
+            case HttpParse::HeaderTooLarge:
+                finish_error(431, "请求头过大");
+                return;
+            case HttpParse::BodyTooLarge:
+                finish_error(413, "请求体过大");
+                return;
+            case HttpParse::UnsupportedTransfer:
+                finish_error(501, "不支持的 Transfer-Encoding");
+                return;
+            case HttpParse::BadRequest:
+            default:
+                finish_error(400, "请求格式错误");
+                return;
+        }
+    }
+
     void do_read() {
         auto self = shared_from_this();
         socket_.async_read_some(
             asio::buffer(scratch_),
             [this, self](const asio::error_code& ec, std::size_t bytes) {
                 if (ec) return;   // 客户端断开，直接释放
-
                 buffer_.append(scratch_.data(), bytes);
-
-                HttpRequest request;
-                switch (parse_request(buffer_, limits_, request)) {
-                    case HttpParse::NeedMore:
-                        if (buffer_.size() >
-                            limits_.max_header_bytes + limits_.max_body_bytes) {
-                            finish_error(413, "请求过大");
-                            return;
-                        }
-                        do_read();
-                        return;
-
-                    case HttpParse::Ok: {
-                        auto response = std::make_shared<Response>(std::move(socket_));
-                        handler_(request, std::move(response));
-                        return;
-                    }
-
-                    case HttpParse::HeaderTooLarge:
-                        finish_error(431, "请求头过大");
-                        return;
-                    case HttpParse::BodyTooLarge:
-                        finish_error(413, "请求体过大");
-                        return;
-                    case HttpParse::UnsupportedTransfer:
-                        finish_error(501, "暂不支持 chunked 请求体，请用 Content-Length");
-                        return;
-                    case HttpParse::BadRequest:
-                    default:
-                        finish_error(400, "请求格式错误");
-                        return;
-                }
+                process();
             });
+    }
+
+    void dispatch(HttpRequest request) {
+        const bool keep_alive = wants_keep_alive(request);
+
+        auto response = std::make_shared<Response>(std::move(socket_));
+        response->set_keep_alive(keep_alive);
+
+        // 响应收尾时把 socket 收回来继续读下一个请求；不能复用就让 self 自然释放。
+        auto self = shared_from_this();
+        response->set_on_done([self](asio::ip::tcp::socket&& sock, bool reusable) {
+            if (!reusable || !sock.is_open()) return;
+            self->socket_ = std::move(sock);
+            self->process();
+        });
+
+        handler_(request, response);
     }
 
     void finish_error(int status, std::string message) {
@@ -69,6 +102,12 @@ private:
             fmt::format(R"({{"error":{{"message":"{}","type":"invalid_request_error"}}}})",
                         json_escape(message));
         response->send_json(status, body);
+    }
+
+    static bool wants_keep_alive(const HttpRequest& request) {
+        const std::string conn = lower_ascii(request.header("connection"));
+        if (request.version == "HTTP/1.0") return conn.find("keep-alive") != std::string::npos;
+        return conn.find("close") == std::string::npos;
     }
 
     asio::ip::tcp::socket  socket_;

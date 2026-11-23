@@ -38,6 +38,60 @@ bool parse_unsigned(std::string_view text, std::size_t& out) {
     return true;
 }
 
+enum class ChunkResult { Ok, NeedMore, Bad, TooLarge };
+
+/// 解 chunked 体。raw 从第一个 chunk 的 size 行开始。
+/// 因为每次收数据都从头重扫，复杂度是 O(n²)，但请求体是几十 KB 级别，可以接受。
+ChunkResult decode_chunked(std::string_view raw, std::size_t max_body, std::string& body,
+                           std::size_t& consumed) {
+    std::size_t pos = 0;
+
+    while (true) {
+        const std::size_t eol = raw.find("\r\n", pos);
+        if (eol == kNpos) return ChunkResult::NeedMore;
+
+        std::string_view line = raw.substr(pos, eol - pos);
+        if (const std::size_t semi = line.find(';'); semi != kNpos) {
+            line = line.substr(0, semi);   // 丢 chunk extension
+        }
+        if (line.empty()) return ChunkResult::Bad;
+
+        std::size_t size = 0;
+        for (const char c : line) {
+            int digit = -1;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            if (digit < 0) return ChunkResult::Bad;
+            if (size > (SIZE_MAX - static_cast<std::size_t>(digit)) / 16) {
+                return ChunkResult::TooLarge;
+            }
+            size = size * 16 + static_cast<std::size_t>(digit);
+        }
+
+        pos = eol + 2;
+
+        if (size == 0) {
+            // 结束块。可能有 trailer，也可能直接是空行。
+            if (raw.size() >= pos + 2 && raw.substr(pos, 2) == "\r\n") {
+                consumed = pos + 2;
+                return ChunkResult::Ok;
+            }
+            const std::size_t end = raw.find("\r\n\r\n", pos);
+            if (end == kNpos) return ChunkResult::NeedMore;
+            consumed = end + 4;
+            return ChunkResult::Ok;
+        }
+
+        if (body.size() + size > max_body) return ChunkResult::TooLarge;
+        if (raw.size() < pos + size + 2) return ChunkResult::NeedMore;
+
+        body.append(raw.data() + pos, size);
+        if (raw.substr(pos + size, 2) != "\r\n") return ChunkResult::Bad;
+        pos += size + 2;
+    }
+}
+
 } // namespace
 
 std::string_view HttpRequest::path() const {
@@ -57,8 +111,10 @@ std::string_view HttpRequest::header(std::string_view name) const {
     return std::string_view(it->second);
 }
 
-HttpParse parse_request(std::string_view buffer, const HttpLimits& limits, HttpRequest& out) {
+HttpParse parse_request(std::string_view buffer, const HttpLimits& limits, HttpRequest& out,
+                        std::size_t& consumed) {
     out = {};
+    consumed = 0;
 
     const std::size_t header_end = buffer.find("\r\n\r\n");
     if (header_end == kNpos) {
@@ -103,11 +159,29 @@ HttpParse parse_request(std::string_view buffer, const HttpLimits& limits, HttpR
         pos = e + 2;
     }
 
-    // 传输方式
+    // 传输方式：chunked 优先于 Content-Length
+    const std::size_t body_start = header_end + 4;
+
     if (const std::string_view te = out.header("transfer-encoding"); !te.empty()) {
         if (lower_ascii(te).find("chunked") != std::string::npos) {
-            return HttpParse::UnsupportedTransfer;
+            std::string  decoded;
+            std::size_t  used = 0;
+            switch (decode_chunked(buffer.substr(body_start), limits.max_body_bytes, decoded,
+                                   used)) {
+                case ChunkResult::Ok:
+                    out.body  = std::move(decoded);
+                    consumed  = body_start + used;
+                    return HttpParse::Ok;
+                case ChunkResult::NeedMore:
+                    return HttpParse::NeedMore;
+                case ChunkResult::TooLarge:
+                    return HttpParse::BodyTooLarge;
+                case ChunkResult::Bad:
+                default:
+                    return HttpParse::BadRequest;
+            }
         }
+        return HttpParse::UnsupportedTransfer;
     }
 
     std::size_t content_length = 0;
@@ -116,10 +190,10 @@ HttpParse parse_request(std::string_view buffer, const HttpLimits& limits, HttpR
     }
     if (content_length > limits.max_body_bytes) return HttpParse::BodyTooLarge;
 
-    const std::size_t body_start = header_end + 4;
     if (buffer.size() < body_start + content_length) return HttpParse::NeedMore;
 
     out.body.assign(buffer.substr(body_start, content_length));
+    consumed = body_start + content_length;
     return HttpParse::Ok;
 }
 
