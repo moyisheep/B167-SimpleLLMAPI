@@ -8,6 +8,7 @@
 | Asio (standalone) | 下游 HTTP 服务 | Boost Software License 1.0 | 保留版权声明 |
 | toml++ | 配置文件解析 | MIT | 保留版权声明 |
 | fmt | 字符串格式化 | MIT | 保留版权声明 |
+| SQLite | 路由状态持久化 | Public Domain | 无额外义务（感谢原作者） |
 | wxWidgets（可选 UI） | 桌面界面 | wxWindows Library Licence（LGPL + 静态链接例外） | 附带许可全文；仅对 wxWidgets 本身的修改需按原条款公开 |
 | OpenSSL（仅 Linux 构建的 libcurl 后端） | TLS | Apache-2.0 | 附带 LICENSE 与 NOTICE |
 

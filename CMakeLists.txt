@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SimpleLLMAPI VERSION 0.2.0 LANGUAGES CXX)
+project(SimpleLLMAPI VERSION 0.2.1 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # 全局设定
@@ -52,6 +52,7 @@ target_compile_definitions(slapi_compile_options INTERFACE
 # 依赖
 # ---------------------------------------------------------------------------
 find_package(CURL REQUIRED)
+find_package(SQLite3 REQUIRED)
 find_package(Threads REQUIRED)
 
 if(SIMPLELLMAPI_FETCH_DEPS)
@@ -112,6 +113,7 @@ add_executable(simplellmapi
     src/proxy/upstream.cpp
     src/route/router.cpp
     src/app/agent.cpp
+    src/store/store.cpp
 )
 
 target_compile_definitions(simplellmapi PRIVATE
@@ -127,6 +129,7 @@ target_include_directories(simplellmapi PRIVATE
 
 target_link_libraries(simplellmapi PRIVATE
     CURL::libcurl
+    SQLite::SQLite3
     Threads::Threads
     slapi_compile_options
 )
