@@ -21,6 +21,9 @@ bool json_find_top_string(std::string_view body,
 /// 便捷版：只取值。
 bool json_get_top_string(std::string_view body, std::string_view key, std::string& value);
 
+/// 读取顶层对象的整数字段。只认纯数字（不含小数、指数），够用了。
+bool json_get_top_int(std::string_view body, std::string_view key, long& value);
+
 /// 把顶层对象的某个字符串值替换掉。失败返回 false。
 bool json_replace_top_string(std::string& body, std::string_view key, std::string_view new_value);
 

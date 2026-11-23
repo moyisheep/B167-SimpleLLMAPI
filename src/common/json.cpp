@@ -168,6 +168,71 @@ bool json_get_top_string(std::string_view body, std::string_view key, std::strin
     return json_find_top_string(body, key, b, e, value);
 }
 
+bool json_get_top_int(std::string_view body, std::string_view key, long& value) {
+    std::size_t i = 0;
+    std::size_t depth = 0;
+    std::string pending_key;
+    bool have_pending_key = false;
+    bool expect_value = false;
+
+    while (i < body.size()) {
+        if (expect_value) {
+            while (i < body.size() && is_space(body[i])) ++i;
+            if (i >= body.size()) break;
+
+            const char c = body[i];
+            if (c == '-' || (c >= '0' && c <= '9')) {
+                const bool neg = (c == '-');
+                if (neg) ++i;
+                long v   = 0;
+                bool any = false;
+                while (i < body.size() && body[i] >= '0' && body[i] <= '9') {
+                    v = v * 10 + (body[i] - '0');
+                    ++i;
+                    any = true;
+                }
+                if (!any) return false;
+                value = neg ? -v : v;
+                return true;
+            }
+            // 不是整数（小数、布尔、对象……），这个键对我们没用。
+            expect_value = false;
+            continue;
+        }
+
+        const char c = body[i];
+
+        if (c == '"') {
+            std::string content;
+            if (!read_string(body, i, content)) return false;
+            if (depth == 1) {
+                pending_key      = std::move(content);
+                have_pending_key = true;
+            }
+            continue;
+        }
+
+        if (c == '{' || c == '[') {
+            ++depth;
+            ++i;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            if (depth > 0) --depth;
+            ++i;
+            continue;
+        }
+        if (c == ':' && depth == 1 && have_pending_key && pending_key == key) {
+            expect_value     = true;
+            have_pending_key = false;
+            ++i;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
 bool json_replace_top_string(std::string& body,
                              std::string_view key,
                              std::string_view new_value) {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SimpleLLMAPI VERSION 0.3.1 LANGUAGES CXX)
+project(SimpleLLMAPI VERSION 0.4.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # 全局设定
@@ -106,6 +106,7 @@ add_executable(simplellmapi
     src/main.cpp
     src/common/json.cpp
     src/common/log.cpp
+    src/common/tokens.cpp
     src/config/config.cpp
     src/http/request.cpp
     src/http/response.cpp
