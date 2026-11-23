@@ -257,3 +257,42 @@ Linux 上用临时 `HOME`（不污染真实目录）跑一遍：
 | 代理指向没人监听的端口 | 该次请求按传输错误换家，全失败返回 502 |
 | 热重载改 proxy | 下一次请求立刻按新代理出去（无需重启） |
 | `doctor` | 打印 `上游代理：...`，并统计有几家直连 |
+
+## 调用历史 / 数据导入自测（M4.7）
+
+造一个假的原版库（列按 FreeLLMAPI 的 `requests` 建）：
+
+```python
+import sqlite3
+db = sqlite3.connect("fake_freeapi.db")
+db.executescript("""
+CREATE TABLE requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL, model_id TEXT NOT NULL,
+  key_id INTEGER, status TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0,
+  error TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  ttfb_ms INTEGER, requested_model TEXT, request_type TEXT);
+""")
+# 插入若干行，created_at 用 "YYYY-MM-DD HH:MM:SS"（UTC），status 用 success/error/rate_limited
+```
+
+| 场景 | 期望 |
+|---|---|
+| `import --from fake.db --to out.db --dry-run` | 打印读取行数、将写入行数、时间范围，目标库不被创建 |
+| 去掉 `--dry-run` | 打印 `写入 N 行，已存在跳过 0 行，无法解析丢弃 0 行` |
+| 再跑一次 | `写入 0 行，已存在跳过 N 行`（靠 `(source, src_id)` 去重，不翻倍） |
+| `history --days 30 --to out.db` | 总计、按 provider、按 model、按天四张表，成功+失败=请求数 |
+| 源库带 `ttfb_ms` | 聚合里的首字延迟非 0；没有该列则显示 0，不报错 |
+| `created_at` 是毫秒整数 / ISO8601 | 都能解析，不丢行 |
+| 源库里没有 `requests` 表 | 退出码 1，明确提示"不是 FreeLLMAPI 的库" |
+
+live 记录（网关自己记的）：
+
+| 场景 | 期望 |
+|---|---|
+| 正常 `POST /v1/chat/completions` | 1 秒后 `/api/history?days=1` 的请求数 +1，`source=live` |
+| 上游 500（唯一候选） | 记 1 条 `ok=0`，`status=500`，客户端收到的是 500 而不再是笼统 502 |
+| 中途换家成功 | 仍只记 1 行（记最终命中的 provider/model） |
+| 配 `api_token` 后访问 `/api/history` | 不带 token 401，带 Bearer 200 |
+| 请求刚结束就 `kill -TERM` | 退出前 flush，库里仍有这条（1 秒定时器没来得及也不丢） |
+| `state_db = "off"` | 不记录、不占内存，`/api/history` 返回 503 |

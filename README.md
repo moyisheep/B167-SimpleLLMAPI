@@ -21,6 +21,7 @@
 | M4 | 模型目录自动发现 | 完成 |
 | M4 | 开机自启/服务定义：Linux systemd user unit 完成，Windows 计划任务提示 | 部分完成 |
 | M4.5 | 上游 HTTP/SOCKS 代理，可按 provider 覆盖或绕过 | 完成 |
+| M4.7 | 调用历史落库 + 原版 FreeLLMAPI 数据导入 + 历史聚合接口 | 完成 |
 | M4 | 托盘图标、Windows SCM 服务 | 待做（需要 Windows 侧编译验证） |
 
 ## 两个可执行文件
@@ -72,7 +73,7 @@ SimpleLLMAPI.exe serve      # 默认就是 serve
 ```
 
 ```
-INFO  SimpleLLMAPI 0.4.6 已启动
+INFO  SimpleLLMAPI 0.4.7 已启动
 INFO  API   : http://127.0.0.1:8787/v1
 INFO  鉴权  : 已启用（Bearer / x-api-key）      # 未配 api_token 时这行不出现
 INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
@@ -104,6 +105,8 @@ for chunk in stream:
 | POST | `/v1/chat/completions` | 支持 `stream: true`，上游 SSE 逐块透传 |
 | GET | `/api/stats` | 运行状态：provider 冷却/配额（rpm/rpd/tpm）/延迟、按模型统计、累计 token、最近 40 次尝试（JSON） |
 | GET | `/api/stats?format=tsv` | 同上，扁平 TSV，界面用这个（`text/tab-separated-values`） |
+| GET | `/api/history?days=N` | 调用历史聚合：总计 / 按天 / 按 provider / 按 model（默认 30 天，最多 365） |
+| GET | `/api/history?days=N&format=tsv` | 同上，扁平 TSV（`#total` / `#daily` / `#providers` / `#models` 四段） |
 | GET | `/` | 服务信息 |
 
 `model` 支持：
@@ -270,12 +273,45 @@ proxy = "off"                         # 这家直连，绕过全局代理（off/
 ```
 SimpleLLMAPI [serve] [--config <path>] [--port <n>] [--log-level trace|debug|info|warn|error]
 SimpleLLMAPI doctor
+SimpleLLMAPI import --from <freeapi.db> [--to <db>] [--dry-run]
+SimpleLLMAPI history [--days <n>] [--to <db>]
 SimpleLLMAPI --install-service [--config <path>] [--port <n>]
 SimpleLLMAPI --uninstall-service
 SimpleLLMAPI --version
 
 SimpleLLMAPI-UI [--port <n>] [--token <token>]
 ```
+
+## 调用历史与数据迁移
+
+每次客户端请求在网关里都会留下**一行**历史（换家重试的中间尝试不单独记，否则"请求数"会虚高）：
+
+| 字段 | 说明 |
+|---|---|
+| `ts` | Unix 秒（UTC） |
+| `provider` / `model` | 最终命中的上游与实际使用的模型 |
+| `status` / `ok` | 上游 HTTP 状态；传输层失败为 0 |
+| `ttfb_ms` | 首字节延迟，失败为 0 |
+| `prompt_tokens` / `completion_tokens` | 有 `usage` 就用上游的，没有就按估算/字节折算 |
+| `source` / `src_id` | `live` 表示自己记的；导入的行带来源与源表行 id，用于去重 |
+
+写入是**攒批**的：记录先进内存队列（上限 4096 条，超了丢最老的），1 秒定时器批量落一个事务，
+进程退出时再 flush 一次。不配 `state_db` 就完全不记，也不占内存。
+
+```bash
+# 从原版 FreeLLMAPI 的库搬调用记录（源库只读打开，不动原数据）
+SimpleLLMAPI import --from ~/freellmapi/server/data/freeapi.db --dry-run   # 先看会导多少
+SimpleLLMAPI import --from ~/freellmapi/server/data/freeapi.db
+
+# 看统计（不启服务也能查）
+SimpleLLMAPI history --days 30
+```
+
+- 目标库默认取配置里的 `server.state_db`，也可 `--to` 指定；没有配置时 `--to` 必填。
+- 导入靠 `(source, src_id)` 唯一索引去重，**重复跑不会翻倍**，可以放心定期增量导。
+- `requests.status` 是字符串：`success/ok/completed/streamed` 或 3 位 HTTP 码算成功，其余算失败。
+- `created_at` 是 `datetime('now')` 的 UTC 文本，按 UTC 解析；按天聚合展示时换成本地时区。
+- 原版的 `api_keys` 是 AES-256-GCM 加密的，**不导入**（也没有明文可导），只在配置里重新填。
 
 ## 开机自启 / 后台服务
 

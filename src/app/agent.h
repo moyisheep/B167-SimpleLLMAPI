@@ -51,10 +51,12 @@ private:
     void handle_health(std::shared_ptr<Response> response);
     void handle_models(std::shared_ptr<Response> response);
     void handle_stats(const HttpRequest& request, std::shared_ptr<Response> response);
+    void handle_history(const HttpRequest& request, std::shared_ptr<Response> response);
     void handle_chat(const HttpRequest& request, std::shared_ptr<Response> response);
 
     void schedule_flush();
     void flush_state();
+    void flush_history();
 
     void watch_config();
     void check_config_mtime();
@@ -80,6 +82,8 @@ private:
     std::filesystem::file_time_type config_mtime_{};
     std::uintmax_t                  config_size_   = 0;
     Metrics                         metrics_;
+    /// live 调用记录先落这里，再按 1 秒批量写库。
+    std::shared_ptr<HistorySink>    history_;
     bool                            persist_enabled_ = false;
     bool                            shut_down_       = false;
 };

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <map>
 #include <string>
 #include <utility>
@@ -87,7 +88,8 @@ public:
                  bool auto_mode,
                  std::size_t prompt_est,
                  std::size_t output_reserve,
-                 std::shared_ptr<Response> response)
+                 std::shared_ptr<Response> response,
+                 std::shared_ptr<HistorySink> history)
         : upstream_(std::move(upstream)),
           router_(std::move(router)),
           metrics_(metrics),
@@ -97,7 +99,8 @@ public:
           auto_mode_(auto_mode),
           response_(std::move(response)),
           prompt_est_(prompt_est),
-          output_reserve_(output_reserve) {}
+          output_reserve_(output_reserve),
+          history_(std::move(history)) {}
 
     void start() {
         // 背压与断连都要反馈到上游，回调用 weak_ptr 捕获以避免和 response_ 形成引用环。
@@ -128,6 +131,7 @@ private:
             upstream_->cancel(current_upstream_id_);
         }
         finish_usage(committed_);
+        record_history(committed_, committed_ ? 200 : 0);
     }
 
     void try_next() {
@@ -138,6 +142,7 @@ private:
 
         if (exhausted) {
             finish_usage(committed_);   // 防御：正常路径每次尝试结束都已结算
+            record_history(committed_, committed_ ? 200 : last_error_status_);
             if (!committed_) {
                 LOG_WARN("候选上游耗尽，共尝试 {} 次", attempts_);
                 metrics_.note_end(false);
@@ -242,6 +247,7 @@ private:
     void commit_stream(int status, std::string content_type) {
         if (response_->closed()) return;
         committed_ = true;
+        if (first_byte_ms_ == 0) first_byte_ms_ = elapsed_ms();
         if (content_type.empty()) content_type = "text/event-stream; charset=utf-8";
         response_->begin_chunked(status, content_type);
     }
@@ -250,6 +256,7 @@ private:
         if (status < 0) {
             // 我们自己掐掉的（客户端断开），不是上游的故障，别记它的失败。
             finish_usage(committed_);
+            record_history(committed_, committed_ ? 200 : 0);
             metrics_.note_end(false);
             return;
         }
@@ -257,12 +264,14 @@ private:
         if (response_->closed()) {
             // 客户端自己断了，这次请求不算成功；token 按已经写出去的部分结算。
             finish_usage(committed_);
+            record_history(committed_, committed_ ? 200 : 0);
             metrics_.note_end(false);
             return;
         }
 
         if (committed_) {
             finish_usage(true);
+            record_history(curl_ok, status > 0 ? status : 200);
             if (curl_ok) {
                 note_success();
                 track_attempt(status > 0 ? status : 200, true);
@@ -293,6 +302,10 @@ private:
             if (retryable_status(effective)) {
                 router_->note_failure(current_, effective, false);
                 track_attempt(effective, false);
+                // 留着最后一次真实状态：全都试完时直接把上游的错误码透传出去，
+                // 比笼统的 502 有用（客户端能区分是限流还是服务端挂了）。
+                last_error_status_ = effective;
+                last_error_body_   = error_buffer_;
                 LOG_WARN("{} 返回 HTTP {}，换下一家", current_.provider_name, effective);
                 try_next();
                 return;
@@ -313,6 +326,7 @@ private:
             // 指定了模型的客户端错误，原样透传，换谁都没意义。
             track_attempt(effective, false);
             metrics_.note_end(false);
+            record_history(false, effective);
             response_->send_json(effective, error_buffer_);
             return;
         }
@@ -322,6 +336,7 @@ private:
         note_success();
         track_attempt(status > 0 ? status : 200, true);
         metrics_.note_end(true);
+        record_history(true, status > 0 ? status : 200);
         response_->send_json(status > 0 ? status : 200, "");
     }
 
@@ -364,6 +379,8 @@ private:
 
         long prompt = 0, completion = 0;
         if (parse_usage_tokens(usage_tail_, prompt, completion)) {
+            last_prompt_tokens_     = prompt;
+            last_completion_tokens_ = completion;
             metrics_.note_tokens(prompt, completion);
             router_->settle_tokens(current_, reserved_tokens_, prompt + completion);
             return;
@@ -372,8 +389,30 @@ private:
         // 没有 usage（多数免费端点流式不带）：prompt 用估算，输出按写出的字节折算。
         completion = tokens_from_stream_bytes(written_bytes_);
         const long prompt_final = static_cast<long>(prompt_est_);
+        last_prompt_tokens_     = prompt_final;
+        last_completion_tokens_ = completion;
         metrics_.note_tokens(prompt_final, completion);
         router_->settle_tokens(current_, reserved_tokens_, prompt_final + completion);
+    }
+
+    /// 一次客户端请求只记一行：最终落在哪家、实际用了哪个模型、成功与否。
+    /// 中途换家的尝试不单独记，否则统计里的"请求数"会比客户端实际请求多。
+    void record_history(bool ok, int status) {
+        if (history_done_ || !history_) return;
+        history_done_ = true;
+        if (current_.provider_name.empty() || current_.model.empty()) return;
+
+        HistoryRow row;
+        row.ts                = static_cast<long long>(std::time(nullptr));
+        row.provider          = current_.provider_name;
+        row.model             = current_.model;
+        row.status            = status;
+        row.ok                = ok;
+        row.ttfb_ms           = static_cast<int>(first_byte_ms_);
+        row.prompt_tokens     = last_prompt_tokens_;
+        row.completion_tokens = last_completion_tokens_;
+        row.source            = "live";
+        history_->push(std::move(row));
     }
 
     std::shared_ptr<UpstreamEngine> upstream_;
@@ -408,6 +447,12 @@ private:
     std::size_t         written_bytes_   = 0;
     std::string         usage_tail_;
     unsigned long long  current_upstream_id_ = 0;
+
+    std::shared_ptr<HistorySink> history_;
+    bool                history_done_      = false;
+    long                first_byte_ms_     = 0;
+    long long           last_prompt_tokens_     = 0;
+    long long           last_completion_tokens_ = 0;
 };
 
 } // namespace
@@ -452,6 +497,7 @@ Agent::Agent(asio::io_context& io, std::filesystem::path config_path, AppConfig 
 
     runtime_->router->clear_dirty();
     persist_enabled_ = true;
+    history_         = std::make_shared<HistorySink>();
     schedule_flush();
     watch_config();
 }
@@ -687,7 +733,20 @@ void Agent::schedule_flush() {
     });
 }
 
+void Agent::flush_history() {
+    if (!history_ || !persist_enabled_) return;
+
+    std::vector<HistoryRow> rows = history_->drain();
+    if (rows.empty()) return;
+
+    std::string err;
+    if (!store_.append_history(rows, err)) {
+        LOG_WARN("调用历史写库失败（{} 条）：{}", rows.size(), err);
+    }
+}
+
 void Agent::flush_state() {
+    flush_history();
     if (!persist_enabled_) return;
 
     const auto& router = runtime_->router;
@@ -737,6 +796,14 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
         handle_stats(request, std::move(response));
         return;
     }
+    if (path == "/api/history") {
+        if (request.method != "GET") {
+            response->send_json(405, bad_request("只支持 GET"));
+            return;
+        }
+        handle_history(request, std::move(response));
+        return;
+    }
     if (path == "/v1/models") {
         if (request.method != "GET") {
             response->send_json(405, bad_request("只支持 GET"));
@@ -757,7 +824,7 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
         response->send_json(
             200,
             fmt::format(
-                R"({{"name":"SimpleLLMAPI","version":"{}","endpoints":["/v1/models","/v1/chat/completions","/api/stats","/healthz"]}})",
+                R"({{"name":"SimpleLLMAPI","version":"{}","endpoints":["/v1/models","/v1/chat/completions","/api/stats","/api/history","/healthz"]}})",
                 SIMPLELLMAPI_VERSION));
         return;
     }
@@ -838,8 +905,108 @@ void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> re
     auto dispatcher = std::make_shared<ChatDispatch>(
         upstream_, rt->router, metrics_, std::move(candidates), request.body, requested_model,
         requested_model.empty() || requested_model == "auto", prompt_est, output_reserve,
-        std::move(response));
+        std::move(response), history_);
     dispatcher->start();
+}
+
+void Agent::handle_history(const HttpRequest& request, std::shared_ptr<Response> response) {
+    int days = 30;
+    {
+        // 只认 ?days=N，够用，不做通用 query 解析。
+        const std::string_view q = request.query();
+        const std::size_t at = q.find("days=");
+        if (at != std::string_view::npos) {
+            int v = 0;
+            bool has = false;
+            for (std::size_t i = at + 5; i < q.size() && std::isdigit(static_cast<unsigned char>(q[i])); ++i) {
+                v = v * 10 + (q[i] - '0');
+                has = true;
+            }
+            if (has) days = v;
+        }
+    }
+    if (days < 1) days = 1;
+    if (days > 365) days = 365;
+
+    std::vector<HistoryDay>   daily;
+    std::vector<HistoryGroup> providers;
+    std::vector<HistoryGroup> models;
+    long long total = 0, ok = 0, fail = 0, tokens = 0;
+    std::string err;
+
+    if (!store_.enabled()) {
+        response->send_json(503, proxy_error("状态库未启用，没有调用历史可查"));
+        return;
+    }
+    if (!store_.history_summary(days, daily, providers, models, total, ok, fail, tokens, err)) {
+        response->send_json(500, proxy_error(fmt::format("读调用历史失败：{}", err)));
+        return;
+    }
+
+    const bool tsv = request.query().find("format=tsv") != std::string_view::npos;
+
+    if (tsv) {
+        std::string out;
+        out.reserve(256 + daily.size() * 48 + (providers.size() + models.size()) * 48);
+
+        out += "#total\n";
+        out += fmt::format("days\t{}\nrequests\t{}\nok\t{}\nfail\t{}\ntokens\t{}\n", days, total, ok,
+                           fail, tokens);
+
+        out += "#daily\n";
+        out += "date\trequests\tok\tfail\ttokens\n";
+        for (const HistoryDay& d : daily) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\n", d.date, d.requests, d.ok,
+                               d.requests - d.ok, d.tokens);
+        }
+
+        out += "#providers\n";
+        out += "provider\trequests\tok\tfail\ttokens\tavg_ttfb_ms\n";
+        for (const HistoryGroup& g : providers) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{:.0f}\n", g.name, g.requests, g.ok, g.fail,
+                               g.tokens, g.avg_ttfb_ms);
+        }
+
+        out += "#models\n";
+        out += "model\trequests\tok\tfail\ttokens\tavg_ttfb_ms\n";
+        for (const HistoryGroup& g : models) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{:.0f}\n", g.name, g.requests, g.ok, g.fail,
+                               g.tokens, g.avg_ttfb_ms);
+        }
+
+        response->send_json(200, out);
+        return;
+    }
+
+    std::string json = fmt::format(
+        R"({{"days":{},"total":{{"requests":{},"ok":{},"fail":{},"tokens":{}}},"daily":[)",
+        days, total, ok, fail, tokens);
+    for (std::size_t i = 0; i < daily.size(); ++i) {
+        const HistoryDay& d = daily[i];
+        if (i) json += ",";
+        json += fmt::format(
+            R"({{"date":"{}","requests":{},"ok":{},"fail":{},"tokens":{}}})", json_escape(d.date),
+            d.requests, d.ok, d.requests - d.ok, d.tokens);
+    }
+    json += R"(],"providers":[)";
+    for (std::size_t i = 0; i < providers.size(); ++i) {
+        const HistoryGroup& g = providers[i];
+        if (i) json += ",";
+        json += fmt::format(
+            R"({{"name":"{}","requests":{},"ok":{},"fail":{},"tokens":{},"avg_ttfb_ms":{:.0f}}})",
+            json_escape(g.name), g.requests, g.ok, g.fail, g.tokens, g.avg_ttfb_ms);
+    }
+    json += R"(],"models":[)";
+    for (std::size_t i = 0; i < models.size(); ++i) {
+        const HistoryGroup& g = models[i];
+        if (i) json += ",";
+        json += fmt::format(
+            R"({{"name":"{}","requests":{},"ok":{},"fail":{},"tokens":{},"avg_ttfb_ms":{:.0f}}})",
+            json_escape(g.name), g.requests, g.ok, g.fail, g.tokens, g.avg_ttfb_ms);
+    }
+    json += "]}";
+
+    response->send_json(200, json);
 }
 
 void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> response) {
