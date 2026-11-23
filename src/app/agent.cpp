@@ -70,13 +70,41 @@ public:
           body_(std::move(body)),
           requested_model_(std::move(requested_model)),
           auto_mode_(auto_mode),
+          response_(std::move(response)),
           prompt_est_(prompt_est),
-          output_reserve_(output_reserve),
-          response_(std::move(response)) {}
+          output_reserve_(output_reserve) {}
 
-    void start() { try_next(); }
+    void start() {
+        // 背压与断连都要反馈到上游，回调用 weak_ptr 捕获以避免和 response_ 形成引用环。
+        std::weak_ptr<ChatDispatch> weak = shared_from_this();
+
+        response_->set_on_backpressure([weak](bool paused) {
+            if (auto self = weak.lock()) self->set_upstream_paused(paused);
+        });
+        response_->set_on_closed([weak] {
+            if (auto self = weak.lock()) self->on_client_gone();
+        });
+
+        try_next();
+    }
 
 private:
+    void set_upstream_paused(bool paused) {
+        if (current_upstream_id_ == 0) return;
+        upstream_->pause(current_upstream_id_, paused);
+        LOG_DEBUG("下游积压，{}上游 {}", paused ? "暂停" : "恢复",
+                  current_.provider_name);
+    }
+
+    /// 客户端提前断开：把还在跑的上游请求掐掉，否则会白烧额度直到上游自己写完。
+    void on_client_gone() {
+        if (current_upstream_id_ != 0) {
+            LOG_DEBUG("客户端已断开，取消上游 {}", current_.provider_name);
+            upstream_->cancel(current_upstream_id_);
+        }
+        finish_usage(committed_);
+    }
+
     void try_next() {
         if (response_->closed()) return;
 
@@ -182,7 +210,7 @@ private:
             self_ref->on_attempt_end(curl_ok, status, std::move(error));
         };
 
-        upstream_->submit(std::move(request), std::move(callbacks));
+        current_upstream_id_ = upstream_->submit(std::move(request), std::move(callbacks));
     }
 
     void commit_stream(int status, std::string content_type) {
@@ -193,6 +221,13 @@ private:
     }
 
     void on_attempt_end(bool curl_ok, int status, std::string error) {
+        if (status < 0) {
+            // 我们自己掐掉的（客户端断开），不是上游的故障，别记它的失败。
+            finish_usage(committed_);
+            metrics_.note_end(false);
+            return;
+        }
+
         if (response_->closed()) {
             // 客户端自己断了，这次请求不算成功；token 按已经写出去的部分结算。
             finish_usage(committed_);
@@ -344,6 +379,7 @@ private:
     bool                reserved_active_ = false;
     std::size_t         written_bytes_   = 0;
     std::string         usage_tail_;
+    unsigned long long  current_upstream_id_ = 0;
 };
 
 } // namespace

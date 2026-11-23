@@ -15,6 +15,7 @@
 | M3 | 状态接口 `/api/stats` + wxWidgets 控制台（provider 表、最近请求、延迟曲线） | 完成（界面待 Windows 实测） |
 | M3.5 | 下游 keep-alive 连接复用、`Transfer-Encoding: chunked` 请求体 | 完成 |
 | M3.6 | TPM 限流：prompt 预扣 + 上游 `usage` 结算，跨重启保留 | 完成 |
+| M3.7 | 下游背压（暂停上游）、客户端断开取消上游、上游卡死检测、批量写 | 完成 |
 | M4 | 目录热更新、托盘/自启、注册系统服务 | 待做 |
 
 ## 两个可执行文件
@@ -129,6 +130,18 @@ for chunk in stream:
 单次预留封顶 `tpm/4`，避免一个 `max_tokens: 8192` 的请求独吞整分钟额度。
 窗口是滚动的 60 秒，计数随路由状态一起落库，重启后接着算。
 
+## 背压与断连
+
+慢客户端不该把整条流堆在内存里，客户端按 Esc 也不该让上游继续白跑。
+
+- 下游待写数据超过 **1MB** 就 `curl_easy_pause(CURLPAUSE_RECV)` 暂停该上游，降到 **512KB** 再恢复。
+  压力沿 TCP 窗口一路传导回上游，内存不再随输出长度增长。
+- 客户端断开（写失败）立刻 `cancel` 对应上游作业：mock 侧实测计划发 40000 帧，只发出 199 帧就被切断。
+- 客户端的取消不记成上游的失败（`status = -1`），不会误触发冷却。
+- 上游 **30 秒内一个字节都没进来**（`LOW_SPEED_LIMIT=1` / `LOW_SPEED_TIME=30`）判定卡死，按传输错误换家；
+  不设总超时，正常的长输出不受影响。
+- 客户端读得慢时，`outbox` 里堆着的小块会**合并成一次写**，少一堆 syscall。
+
 ## 状态持久化
 
 路由状态存在 `simplellmapi-state.db`（SQLite，单表单行，WAL 模式）：
@@ -163,12 +176,13 @@ SimpleLLMAPI --version
 
 见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
 
-## 已知限制（M3.6）
+## 已知限制（M3.7）
 
 - 流式响应结束即关连接（客户端无法判断 SSE 何时结束），普通 JSON 响应可复用连接
 - 持久化只覆盖路由状态，不存请求日志和响应内容
 - TPM 的 prompt 估算把 JSON 结构也算进去了，短消息偏高（靠事后结算回正）；
   流式没有 usage 时按字节折算，与真实用量有偏差
+- 背压按"下游待写字节"判断，单个超大响应不读时会一直暂停到客户端恢复或超时
 - 不支持 HTTP 代理配置
 - 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟
 

@@ -1,6 +1,6 @@
 {
   "name": "simplellmapi",
-  "version-string": "0.4.0",
+  "version-string": "0.4.1",
   "description": "把多家免费 LLM 端点聚合到一个 OpenAI 兼容接口的本地网关",
   "dependencies": [
     "curl",
