@@ -33,6 +33,8 @@ struct ProviderConfig {
     int    rpm = 0;
     /// 每天请求上限，0 表示不限。
     int    rpd = 0;
+    /// 每分钟 token 上限（按密钥计），0 表示不限。
+    int    tpm = 0;
 };
 
 struct AppConfig {

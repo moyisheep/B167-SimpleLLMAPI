@@ -35,6 +35,8 @@ weight   = 1.0   # 同级内的相对权重，越大越容易被选中
 priority = 1     # 越小越优先，主力配 1，兜底依次往后
 rpm      = 30    # 每分钟请求上限，0 表示不限（按 provider 官方限额填）
 rpd      = 14000 # 每天请求上限，0 表示不限
+tpm      = 6000  # 每分钟 token 上限，0 表示不限。请求前按 prompt 估算预扣，
+                 # 结束后按上游返回的 usage 多退少补，服务重启也接得上。
 # 不写 api_keys 时会读环境变量 SIMPLELLMAPI_GROQ_KEY
 
 [[provider]]
@@ -45,6 +47,7 @@ models   = ["llama3.1-8b"]
 priority = 2
 rpm      = 30
 rpd      = 14000
+tpm      = 5000
 
 [[provider]]
 name     = "openrouter"
@@ -53,3 +56,4 @@ api_keys = ["sk-or-替换成你的密钥"]
 models   = ["meta-llama/llama-3.1-8b-instruct:free"]
 priority = 3
 rpm      = 20
+tpm      = 4000

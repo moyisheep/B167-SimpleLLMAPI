@@ -115,6 +115,7 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
             p.priority = static_cast<int>((*table)["priority"].value_or(std::int64_t{1}));
             p.rpm      = static_cast<int>((*table)["rpm"].value_or(std::int64_t{0}));
             p.rpd      = static_cast<int>((*table)["rpd"].value_or(std::int64_t{0}));
+            p.tpm      = static_cast<int>((*table)["tpm"].value_or(std::int64_t{0}));
 
             if (const toml::node* keys = table->get("api_keys")) {
                 if (const toml::array* arr = keys->as_array()) {
