@@ -18,6 +18,11 @@ struct ServerConfig {
     /// 在校验开启时，除 /healthz 之外的路径都必须带 `Authorization: Bearer <token>`
     /// 或 `x-api-key`；配了 SIMPLELLMAPI_TOKEN 环境变量时，配置留空即自动取它。
     std::string api_token;
+    /// 从上游 `GET {base_url}/models` 自动补全模型列表（默认关）。
+    /// 只做并集：配置里手写的模型不会因为上游没返回而被删掉。
+    bool discover_models = false;
+    /// 自动刷新间隔，秒。最小值 30。
+    int discover_interval = 600;
 };
 
 struct ProviderConfig {

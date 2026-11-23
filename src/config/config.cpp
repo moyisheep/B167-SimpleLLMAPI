@@ -108,7 +108,17 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
         }
     }
 
-    if (const toml::array* providers = root["provider"].as_array()) {        for (const toml::node& node : *providers) {
+    // 模型目录自动发现：默认关，开了就定时问上游 /models 并把新模型并进来。
+    out.server.discover_models = root["server"]["discover_models"].value_or(false);
+    out.server.discover_interval =
+        static_cast<int>(root["server"]["discover_interval"].value_or(std::int64_t{600}));
+    if (out.server.discover_interval < 30) {
+        LOG_WARN("discover_interval={} 太小，按 30 秒处理", out.server.discover_interval);
+        out.server.discover_interval = 30;
+    }
+
+    if (const toml::array* providers = root["provider"].as_array()) {
+        for (const toml::node& node : *providers) {
             const toml::table* table = node.as_table();
             if (!table) continue;
 
