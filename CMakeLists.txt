@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SimpleLLMAPI VERSION 0.4.6 LANGUAGES CXX)
+project(SimpleLLMAPI VERSION 0.4.7 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # 全局设定
@@ -116,6 +116,7 @@ add_executable(simplellmapi
     src/route/router.cpp
     src/app/agent.cpp
     src/store/store.cpp
+    src/store/importer.cpp
 )
 
 target_compile_definitions(simplellmapi PRIVATE
