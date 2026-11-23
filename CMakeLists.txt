@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(SimpleLLMAPI VERSION 0.4.3 LANGUAGES CXX)
+project(SimpleLLMAPI VERSION 0.4.4 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # 全局设定
@@ -112,6 +112,7 @@ add_executable(simplellmapi
     src/http/response.cpp
     src/http/server.cpp
     src/proxy/upstream.cpp
+    src/proxy/catalog.cpp
     src/route/router.cpp
     src/app/agent.cpp
     src/store/store.cpp
