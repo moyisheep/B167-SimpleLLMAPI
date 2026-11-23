@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -41,6 +42,27 @@ std::string bad_request(std::string_view message) {
 
 std::string proxy_error(std::string_view message) {
     return error_json(message, "proxy_error");
+}
+
+/// 大小写不敏感前缀匹配（HTTP 头的 scheme 是大小写不敏感的）。
+bool starts_with_ci(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) return false;
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i])));
+        const char b = static_cast<char>(std::tolower(static_cast<unsigned char>(prefix[i])));
+        if (a != b) return false;
+    }
+    return true;
+}
+
+/// 定长比较：避免按字节早退泄露 token 前缀信息。
+bool token_equal(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
 }
 
 /// 值得换下一家重试的状态；其余 4xx 是客户端问题，换谁都没用。
@@ -458,6 +480,25 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
     if (path == "/healthz") {
         handle_health(std::move(response));
         return;
+    }
+
+    // 配了 api_token 就要求鉴权。只有 /healthz 豁免（给探活/守护脚本用）；
+    // 其余全部路径（含 / 与 /api/stats）都要 token，免得本机任意进程顺手读到状态。
+    if (!config_.server.api_token.empty()) {
+        std::string_view provided;
+        const std::string_view auth = request.header("authorization");
+        if (starts_with_ci(auth, "Bearer ")) {
+            provided = auth.substr(7);
+        } else {
+            provided = request.header("x-api-key");
+        }
+
+        if (provided.empty() || !token_equal(provided, config_.server.api_token)) {
+            response->send_json(401,
+                                error_json("缺少或错误的 API token（Authorization: Bearer <token>）",
+                                           "invalid_api_key"));
+            return;
+        }
     }
     if (path == "/api/stats") {
         if (request.method != "GET") {
