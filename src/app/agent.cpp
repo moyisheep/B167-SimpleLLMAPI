@@ -5,13 +5,16 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <map>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "common/json.h"
 #include "common/log.h"
 #include "common/tokens.h"
 #include "http/response.h"
+#include "proxy/catalog.h"
 #include "proxy/upstream.h"
 
 #ifndef SIMPLELLMAPI_VERSION
@@ -418,7 +421,8 @@ std::shared_ptr<Agent::Runtime> Agent::make_runtime(AppConfig config) {
 
 Agent::Agent(asio::io_context& io, std::filesystem::path config_path, AppConfig config)
     : io_(io), runtime_(make_runtime(std::move(config))),
-      config_path_(std::move(config_path)), flush_timer_(io_), reload_timer_(io_) {
+      config_path_(std::move(config_path)), flush_timer_(io_), reload_timer_(io_),
+      catalog_timer_(io_) {
     upstream_ = std::make_shared<UpstreamEngine>(io_);
     upstream_->start();
 
@@ -455,6 +459,8 @@ Agent::Agent(asio::io_context& io, std::filesystem::path config_path, AppConfig 
 // 配置热重载
 // ---------------------------------------------------------------------------
 void Agent::watch_config() {
+    sync_catalog_schedule();
+
     if (config_path_.empty()) return;
 
     std::error_code ec;
@@ -475,8 +481,114 @@ void Agent::watch_config() {
     });
 }
 
-void Agent::check_config_mtime() {
-    std::error_code ec;
+// ---------------------------------------------------------------------------
+// 模型目录自动发现
+// ---------------------------------------------------------------------------
+void Agent::sync_catalog_schedule() {
+    const ServerConfig& server = runtime_->config->server;
+
+    if (!server.discover_models || shut_down_) {
+        if (catalog_armed_) {
+            catalog_timer_.cancel();
+            catalog_armed_ = false;
+        }
+        return;
+    }
+    if (catalog_armed_) return;
+
+    catalog_armed_ = true;
+    // 启动后先等 5 秒，别和第一波客户端请求抢网络。
+    const int delay = catalog_first_ ? 5 : server.discover_interval;
+    catalog_first_   = false;
+
+    catalog_timer_.expires_after(std::chrono::seconds(delay));
+    catalog_timer_.async_wait([this](const asio::error_code& ec) {
+        catalog_armed_ = false;
+        if (ec || shut_down_) return;
+        run_catalog_once();
+        sync_catalog_schedule();   // 下一轮
+    });
+}
+
+void Agent::run_catalog_once() {
+    if (catalog_running_) return;   // 上一轮还没回来，跳过这一拍
+    catalog_running_ = true;
+
+    // 配置是不可变对象，抓一份 shared_ptr 给线程，避免和热重载抢 runtime_。
+    auto config = runtime_->config;
+
+    if (catalog_thread_.joinable()) catalog_thread_.join();
+
+    catalog_thread_ = std::thread([this, config] {
+        std::map<std::string, std::vector<std::string>> found;
+
+        for (const ProviderConfig& provider : config->providers) {
+            if (catalog_stop_.load()) return;
+
+            std::string key = provider.api_key;
+            if (key.empty() && !provider.api_keys.empty()) key = provider.api_keys.front();
+
+            ModelCatalog catalog =
+                fetch_model_catalog(provider.base_url, key, 5000, 15000);
+            if (catalog.ok) {
+                found[provider.name] = std::move(catalog.models);
+            } else {
+                LOG_WARN("模型目录拉取失败 {}：{}", provider.name, catalog.error);
+            }
+        }
+
+        if (catalog_stop_.load()) return;
+        asio::post(io_, [this, f = std::move(found)]() mutable {
+            catalog_running_ = false;
+            apply_catalog(std::move(f));
+        });
+    });
+}
+
+void Agent::apply_catalog(std::map<std::string, std::vector<std::string>> found) {
+    if (shut_down_) return;
+
+    // 基于"当前"配置合并，而不是拉取时的旧配置：期间可能已经热重载过。
+    AppConfig merged = *runtime_->config;
+    bool      changed = false;
+
+    for (ProviderConfig& provider : merged.providers) {
+        auto it = found.find(provider.name);
+        if (it == found.end()) continue;
+
+        std::vector<std::string> added;
+        for (const std::string& model : it->second) {
+            if (model.empty()) continue;
+            if (std::find(provider.models.begin(), provider.models.end(), model) !=
+                provider.models.end()) {
+                continue;
+            }
+            provider.models.push_back(model);
+            added.push_back(model);
+            changed = true;
+        }
+
+        if (added.empty()) continue;
+
+        // 日志别太长：最多列 4 个，多的给数字。
+        std::string names;
+        for (std::size_t i = 0; i < added.size() && i < 4; ++i) {
+            if (!names.empty()) names += ", ";
+            names += added[i];
+        }
+        if (added.size() > 4) names += fmt::format(" …共 {} 个", added.size());
+        LOG_INFO("{} 自动发现新模型 {} 个：{}", provider.name, added.size(), names);
+    }
+
+    if (!changed) return;
+
+    auto next = make_runtime(std::move(merged));
+    next->router->restore_state(runtime_->router->serialize_state());
+    flush_state();   // 旧路由器上未落盘的变化先写掉
+    runtime_ = next;
+}
+
+void Agent::check_config_mtime() {    std::error_code ec;
     const auto      mtime = std::filesystem::last_write_time(config_path_, ec);
     if (ec) return;   // 文件正在被改写/暂时挪走，等下一轮
     const std::uintmax_t size = std::filesystem::file_size(config_path_, ec);
@@ -532,6 +644,12 @@ bool Agent::reload_config() {
     flush_state();
 
     runtime_ = next;
+
+    // 新配置可能改了 discover 开关或间隔：把手上的定时器重排一次。
+    catalog_armed_ = false;
+    catalog_first_ = false;
+    catalog_timer_.cancel();
+    sync_catalog_schedule();
     return true;
 }
 
@@ -543,6 +661,11 @@ void Agent::shutdown() {
 
     flush_timer_.cancel();
     reload_timer_.cancel();
+
+    // 目录线程可能正卡在一次 HTTP 请求里，先置停止位再 join。
+    catalog_stop_ = true;
+    catalog_timer_.cancel();
+    if (catalog_thread_.joinable()) catalog_thread_.join();
 
     // 退出前最后写一次，否则关得太快会丢掉最后一秒的变化。
     flush_state();

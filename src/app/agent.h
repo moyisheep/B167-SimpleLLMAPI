@@ -2,10 +2,14 @@
 
 #include <asio.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <thread>
+#include <vector>
 
 #include "app/metrics.h"
 #include "config/config.h"
@@ -55,6 +59,11 @@ private:
     void watch_config();
     void check_config_mtime();
 
+    // 模型目录自动发现。拉取是同步 curl，所以丢到单独线程，结果再 post 回 io 线程。
+    void sync_catalog_schedule();
+    void run_catalog_once();
+    void apply_catalog(std::map<std::string, std::vector<std::string>> found);
+
     asio::io_context&               io_;
     std::shared_ptr<Runtime>        runtime_;
     std::filesystem::path           config_path_;
@@ -62,6 +71,12 @@ private:
     StateStore                      store_;
     asio::steady_timer              flush_timer_;
     asio::steady_timer              reload_timer_;
+    asio::steady_timer              catalog_timer_;
+    std::thread                     catalog_thread_;
+    std::atomic<bool>               catalog_stop_{false};
+    bool                            catalog_running_ = false;
+    bool                            catalog_armed_   = false;
+    bool                            catalog_first_   = true;
     std::filesystem::file_time_type config_mtime_{};
     std::uintmax_t                  config_size_   = 0;
     Metrics                         metrics_;

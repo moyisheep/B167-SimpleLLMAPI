@@ -151,6 +151,12 @@ int main(int argc, char** argv) {
 #endif
         );
         std::printf("provider 数量：%zu\n", config.providers.size());
+        if (config.server.discover_models) {
+            std::printf("模型目录：自动发现开启（每 %d 秒向上游 /models 取一次，只做并集）\n",
+                        config.server.discover_interval);
+        } else {
+            std::printf("模型目录：只用配置里写的 models（需要自动补全时开 discover_models）\n");
+        }
         for (const auto& provider : config.providers) {
             std::printf("  - %-12s -> %s  (%zu 个模型, 密钥 %zu 个, 权重 %.2f, 优先级 %d",
                         provider.name.c_str(), provider.base_url.c_str(),
@@ -195,6 +201,9 @@ int main(int argc, char** argv) {
         LOG_INFO("配置 : {}", path.string());
         if (!config.server.api_token.empty()) {
             LOG_INFO("鉴权 : 已启用（Bearer / x-api-key）");
+        }
+        if (config.server.discover_models) {
+            LOG_INFO("目录 : 自动发现开启，每 {} 秒刷新", config.server.discover_interval);
         }
         for (const auto& provider : config.providers) {
             LOG_INFO("上游 : {} -> {} ({} 个模型)", provider.name,

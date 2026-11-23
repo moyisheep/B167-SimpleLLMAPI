@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace slapi {
 
@@ -26,5 +27,9 @@ bool json_get_top_int(std::string_view body, std::string_view key, long& value);
 
 /// 把顶层对象的某个字符串值替换掉。失败返回 false。
 bool json_replace_top_string(std::string& body, std::string_view key, std::string_view new_value);
+
+/// 收集全文里所有 `"key":"..."` 形式的字符串值（不限深度，按出现顺序）。
+/// 用来读上游 /models 响应里的 `data[].id`；不解析数组结构，够简单也够快。
+std::vector<std::string> json_collect_strings(std::string_view body, std::string_view key);
 
 } // namespace slapi

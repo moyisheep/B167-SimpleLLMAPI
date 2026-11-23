@@ -250,4 +250,36 @@ bool json_replace_top_string(std::string& body,
     return true;
 }
 
+std::vector<std::string> json_collect_strings(std::string_view body, std::string_view key) {
+    std::vector<std::string> values;
+
+    std::size_t i = 0;
+    while (i < body.size()) {
+        if (body[i] != '"') {
+            ++i;
+            continue;
+        }
+
+        std::string name;
+        if (!read_string(body, i, name)) return values;   // 引号没闭合，后面的都不算
+
+        // 跳过空白，看是不是 "key": "value"
+        std::size_t j = i;
+        while (j < body.size() && is_space(body[j])) ++j;
+        if (j >= body.size() || body[j] != ':') continue;
+        ++j;
+        while (j < body.size() && is_space(body[j])) ++j;
+
+        if (name != key || j >= body.size() || body[j] != '"') continue;
+
+        std::string value;
+        if (read_string(body, j, value)) {
+            values.push_back(std::move(value));
+            i = j;
+        }
+    }
+
+    return values;
+}
+
 } // namespace slapi
