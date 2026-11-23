@@ -56,6 +56,10 @@ cmake --build --preset vs2019-x64-release-ui
 
 额外会编译 wxWidgets，首次约 15–25 分钟。产物多一个 `SimpleLLMAPI-UI.exe`。
 
+界面用 `wxWebRequest` 异步取 `/api/stats?format=tsv`，需要 wxWidgets 编译时启用 `wxUSE_WEBREQUEST`（vcpkg 的 `wxwidgets` 在 Windows 上默认走 WinHTTP，满足条件）。若你的 port 关了它，界面会编译失败在 `wx/webrequest.h` 这一行，重新安装 wxwidgets 或换 baseline 即可。
+
+启动顺序无所谓：先开 UI 会显示"核心未连接"，核心起来后 700ms 内自动接上。
+
 ### 打包
 
 ```bat

@@ -12,7 +12,7 @@
 | M1 | 下游 HTTP 服务、上游 curl multi、SSE 断点透传、`/v1/models`、`/v1/chat/completions`、`model=auto` | 完成 |
 | M2 | 多 provider 打分路由、密钥池、rpm/rpd 配额、429/5xx/401 冷却、首 token 前自动换家 | 完成 |
 | M2.5 | 路由状态 SQLite 持久化（配额计数、冷却、密钥停用跨重启） | 完成 |
-| M3 | wxWidgets 控制台（当前 `SimpleLLMAPI-UI` 只是一个壳） | 待做 |
+| M3 | 状态接口 `/api/stats` + wxWidgets 控制台（provider 表、最近请求、延迟曲线） | 完成（界面待 Windows 实测） |
 | M4 | 目录热更新、托盘/自启、发布打包 | 待做 |
 
 ## 两个可执行文件
@@ -20,7 +20,7 @@
 | 文件 | 作用 |
 |---|---|
 | `SimpleLLMAPI.exe` | 核心：HTTP 网关 + CLI，无界面，可单独部署 |
-| `SimpleLLMAPI-UI.exe` | wxWidgets 界面，通过本地 REST 连接核心（M3 完善） |
+| `SimpleLLMAPI-UI.exe` | wxWidgets 控制台：700ms 轮询 `/api/stats`，只管显示，不参与转发 |
 
 ## 快速开始
 
@@ -89,6 +89,8 @@ for chunk in stream:
 | GET | `/healthz` | 存活与 provider 数量 |
 | GET | `/v1/models` | 所有已配置模型 |
 | POST | `/v1/chat/completions` | 支持 `stream: true`，上游 SSE 逐块透传 |
+| GET | `/api/stats` | 运行状态：provider 冷却/配额/延迟、按模型统计、最近 40 次尝试（JSON） |
+| GET | `/api/stats?format=tsv` | 同上，扁平 TSV，界面用这个（`text/tab-separated-values`） |
 | GET | `/` | 服务信息 |
 
 `model` 支持：
@@ -114,6 +116,17 @@ for chunk in stream:
 - 密钥只存 FNV-1a 指纹，不存明文
 - 库打不开、被占用、写失败都只记一条 WARN，自动降级为纯内存，不影响转发
 - 配置换成另一把 key 后，旧记录匹配不上就自然失效，不会串到新 key 上
+
+## 控制台
+
+`SimpleLLMAPI-UI.exe [--port 8787]`，只做展示：
+
+- 左侧 provider 表：状态（正常 / 冷却 Ns / 停用 N 个密钥）、成功失败数、延迟、rpm/rpd 已用
+- 右侧最近请求：时间、上游、模型、HTTP 状态、首字延迟
+- 底部延迟柱状图：绿色成功、红色失败，按峰值归一化
+- 顶部可一键复制 `http://127.0.0.1:8787/v1`
+
+取数是 700ms 一次的异步 HTTP（`wxWebRequest`），上一次没回来就跳过这一轮，界面线程不碰网络 IO。核心没启动时只显示"核心未连接"，不阻塞、不重试风暴。
 
 ## 命令行
 
