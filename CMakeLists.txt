@@ -209,6 +209,20 @@ if(WIN32)
             ".*[/\\\\][Ss]ysWOW64[/\\\\].*"
         DESTINATION .)
 
+    # 界面版一起打包：SDL3.dll 这类界面依赖单独收一套。
+    if(SIMPLELLMAPI_BUILD_UI)
+        install(TARGETS simplellmapi_ui
+            RUNTIME_DEPENDENCY_SET slapi_ui_runtime
+            RUNTIME DESTINATION .)
+        install(RUNTIME_DEPENDENCY_SET slapi_ui_runtime
+            PRE_EXCLUDE_REGEXES
+                "api-ms-win-.*" "ext-ms-.*"
+            POST_EXCLUDE_REGEXES
+                ".*[/\\\\][Ww]indows[/\\\\].*"
+                ".*[/\\\\][Ss]ysWOW64[/\\\\].*"
+            DESTINATION .)
+    endif()
+
     # MSVC 运行时（msvcp140 / vcruntime140…）在上面被一并排除了，
     # 这里从 VS 的 redist 目录单独补上，保证目标机没装 VC++ 运行库也能跑。
     # SKIP=ON 是为了关掉模块自带的安装规则（否则会在 bin/ 下多装一份）。
@@ -221,6 +235,9 @@ if(WIN32)
     endif()
 else()
     install(TARGETS simplellmapi RUNTIME DESTINATION .)
+    if(SIMPLELLMAPI_BUILD_UI)
+        install(TARGETS simplellmapi_ui RUNTIME DESTINATION .)
+    endif()
 endif()
 
 install(FILES

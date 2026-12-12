@@ -68,6 +68,9 @@ cmake --install build\vs2019-x64-release --prefix dist\SimpleLLMAPI-x64
 
 `install()` 已配置 `RUNTIME_DEPENDENCY_SET`，会把 `libcurl.dll` 等运行时 DLL 自动收进 `dist\SimpleLLMAPI-x64`，并排除 `C:\Windows` 下的系统组件。
 
+用 UI 预设（`vs2019-x64-release-ui`）配置时，界面版会一起打包：`SimpleLLMAPI-UI.exe` 连同 `SDL3.dll` 一起进发布目录，
+核心和界面各自收一套运行时依赖。
+
 排除正则必须写成大小写兼容的形式（如 `[Ss]ystem32`）且兼容两种路径分隔符：CMake 的正则区分大小写，写成小写 `system32` 会匹配不上，`kernel32.dll`、`ws2_32.dll` 这些系统 DLL 会被原样打进发布目录。
 
 MSVC 运行时（`msvcp140.dll` / `vcruntime140*.dll`）由 `InstallRequiredSystemLibraries` 从 VS 的 redist 目录单独补齐，保证目标机没装 VC++ 运行库也能直接跑。

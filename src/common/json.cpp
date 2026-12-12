@@ -282,4 +282,55 @@ std::vector<std::string> json_collect_strings(std::string_view body, std::string
     return values;
 }
 
+bool json_find_string(std::string_view body, std::string_view key, std::string& value) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    std::size_t pos = body.find(needle);
+    while (pos != std::string_view::npos) {
+        std::size_t i = pos + needle.size();
+        while (i < body.size() && is_space(body[i])) ++i;
+        if (i < body.size() && body[i] == ':') {
+            ++i;
+            while (i < body.size() && is_space(body[i])) ++i;
+            if (i < body.size() && body[i] == '"') {
+                std::string tmp;
+                if (read_string(body, i, tmp)) {
+                    value = std::move(tmp);
+                    return true;
+                }
+            }
+        }
+        pos = body.find(needle, pos + 1);
+    }
+    return false;
+}
+
+bool json_find_int(std::string_view body, std::string_view key, long& value) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    std::size_t pos = body.find(needle);
+    while (pos != std::string_view::npos) {
+        std::size_t i = pos + needle.size();
+        while (i < body.size() && is_space(body[i])) ++i;
+        if (i < body.size() && body[i] == ':') {
+            ++i;
+            while (i < body.size() && is_space(body[i])) ++i;
+            bool neg = false;
+            if (i < body.size() && (body[i] == '-' || body[i] == '+')) {
+                neg = body[i] == '-';
+                ++i;
+            }
+            if (i < body.size() && body[i] >= '0' && body[i] <= '9') {
+                long v = 0;
+                while (i < body.size() && body[i] >= '0' && body[i] <= '9') {
+                    v = v * 10 + (body[i] - '0');
+                    ++i;
+                }
+                value = neg ? -v : v;
+                return true;
+            }
+        }
+        pos = body.find(needle, pos + 1);
+    }
+    return false;
+}
+
 } // namespace slapi

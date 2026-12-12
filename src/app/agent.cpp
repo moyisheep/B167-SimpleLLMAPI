@@ -80,6 +80,90 @@ bool retryable_status(int status) {
 }
 
 /// 一次 chat 请求的完整生命周期：按顺序尝试候选上游，首个 token 之前失败就换下一家。
+/// 请求体里有没有 "stream":true。缺省按非流式处理（OpenAI 默认即非流式）。
+bool body_wants_stream(std::string_view body) {
+    const std::string needle = "\"stream\"";
+    std::size_t pos = body.find(needle);
+    while (pos != std::string_view::npos) {
+        std::size_t i = pos + needle.size();
+        while (i < body.size() && (body[i] == ' ' || body[i] == '\t' ||
+                                  body[i] == '\n' || body[i] == '\r')) ++i;
+        if (i < body.size() && body[i] == ':') {
+            ++i;
+            while (i < body.size() && (body[i] == ' ' || body[i] == '\t' ||
+                                       body[i] == '\n' || body[i] == '\r')) ++i;
+            if (body.compare(i, 4, "true") == 0) return true;
+            if (body.compare(i, 5, "false") == 0) return false;
+        }
+        pos = body.find(needle, pos + 1);
+    }
+    return false;
+}
+
+/// 上游用 SSE 回、而客户端要 JSON 时：把分片拼成一个 OpenAI 兼容响应。
+/// 有些免费端点无视 stream=false 直接吐 SSE，客户端拿到的却是 SSE 原文，
+/// 这里把它们聚合回 {"choices":[{"message":{"content":...}}]} 的标准形状。
+std::string aggregate_sse_to_json(const std::string& body, const std::string& model) {
+    std::string content;
+    std::string role = "assistant";
+    std::string finish_reason;
+    long prompt_tokens = 0, completion_tokens = 0;
+
+    std::size_t pos = 0;
+    while (pos <= body.size()) {
+        std::size_t eol = body.find('\n', pos);
+        std::string_view line(body);
+        line = line.substr(pos, (eol == std::string::npos ? body.size() : eol) - pos);
+        pos = (eol == std::string::npos) ? body.size() + 1 : eol + 1;
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.rfind("data:", 0) != 0) continue;
+
+        std::string_view payload = line.substr(5);
+        while (!payload.empty() && payload.front() == ' ') payload.remove_prefix(1);
+        if (payload.empty()) continue;
+        if (payload == "[DONE]") break;
+
+        const std::string frame(payload);
+        std::string piece;
+        if (json_find_string(frame, "content", piece)) content += piece;
+        std::string r;
+        if (json_find_string(frame, "role", r) && !r.empty()) role = r;
+        std::string fr;
+        if (json_find_string(frame, "finish_reason", fr) && !fr.empty()) finish_reason = fr;
+        long v = 0;
+        if (json_find_int(frame, "prompt_tokens", v)) prompt_tokens = v;
+        if (json_find_int(frame, "completion_tokens", v)) completion_tokens = v;
+    }
+
+    const long long created = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    // 这里手工拼 JSON：fmt 的格式串里 "{{" / "}}" 转义太容易写错，
+    // 而这段 JSON 的结构固定，用拼接反而更稳。
+    std::string json;
+    json.reserve(content.size() + 320);
+    json += "{\"id\":\"chatcmpl-";
+    json += std::to_string(created);
+    json += "\",\"object\":\"chat.completion\",\"created\":";
+    json += std::to_string(created);
+    json += ",\"model\":\"";
+    json += json_escape(model);
+    json += "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"";
+    json += json_escape(role);
+    json += "\",\"content\":\"";
+    json += json_escape(content);
+    json += "\"},\"finish_reason\":\"";
+    json += json_escape(finish_reason.empty() ? std::string("stop") : finish_reason);
+    json += "\"}],\"usage\":{\"prompt_tokens\":";
+    json += std::to_string(prompt_tokens);
+    json += ",\"completion_tokens\":";
+    json += std::to_string(completion_tokens);
+    json += ",\"total_tokens\":";
+    json += std::to_string(prompt_tokens + completion_tokens);
+    json += "}}";
+    return json;
+}
+
 class ChatDispatch : public std::enable_shared_from_this<ChatDispatch> {
 public:
     ChatDispatch(std::shared_ptr<UpstreamEngine> upstream,
@@ -103,7 +187,9 @@ public:
           response_(std::move(response)),
           prompt_est_(prompt_est),
           output_reserve_(output_reserve),
-          history_(std::move(history)) {}
+          history_(std::move(history)) {
+        client_stream_ = body_wants_stream(body_);
+    }
 
     void start() {
         // 背压与断连都要反馈到上游，回调用 weak_ptr 捕获以避免和 response_ 形成引用环。
@@ -220,7 +306,8 @@ private:
             if (status >= 200 && status < 300) {
                 // 只有真 SSE 才需要边收边转；普通 JSON 先攒完整，回 Content-Length，
                 // 这样下游连接才能 keep-alive 复用（README M3.5）。
-                if (content_type.find("text/event-stream") != std::string::npos) {
+                if (content_type.find("text/event-stream") != std::string::npos &&
+                    self_ref->client_stream_) {
                     self_ref->commit_stream(status, std::move(content_type));
                 } else {
                     self_ref->begin_buffered(status, std::move(content_type));
@@ -241,6 +328,7 @@ private:
                     self_ref->buffered_body_ += chunk;
                     self_ref->written_bytes_ += chunk.size();
                     self_ref->append_usage_tail(chunk);
+                    self_ref->append_usage_tail(chunk);
                     // 超大响应不值得一直攒在内存里，改成边收边转（代价是这条连接不复用）。
                     if (self_ref->buffered_body_.size() > kMaxBufferedResponse) {
                         self_ref->flush_buffered_as_stream();
@@ -249,6 +337,7 @@ private:
                     self_ref->response_->write_chunk(chunk);
                     self_ref->written_bytes_ += chunk.size();
                     self_ref->append_usage_tail(chunk);
+                    self_ref->note_done_marker(chunk);
                 }
             } else if (self_ref->pending_error_) {
                 if (self_ref->error_buffer_.size() + chunk.size() <= kMaxErrorBody) {
@@ -267,11 +356,27 @@ private:
         current_upstream_id_ = upstream_->submit(std::move(request), std::move(callbacks));
     }
 
+    /// 记录上游有没有发过 "data: [DONE]"，标记被拆到两个 chunk 里也能识别。
+    void note_done_marker(const std::string& chunk) {
+        if (saw_done_) return;
+        if (chunk.find("[DONE]") != std::string::npos) {
+            saw_done_ = true;
+            return;
+        }
+        constexpr std::size_t kKeep = 16;
+        done_tail_ += chunk;
+        if (done_tail_.size() > kKeep) {
+            done_tail_.erase(0, done_tail_.size() - kKeep);
+        }
+        if (done_tail_.find("[DONE]") != std::string::npos) saw_done_ = true;
+    }
+
     void commit_stream(int status, std::string content_type) {
         if (response_->closed()) return;
         committed_ = true;
         if (first_byte_ms_ == 0) first_byte_ms_ = elapsed_ms();
         if (content_type.empty()) content_type = "text/event-stream; charset=utf-8";
+        sse_stream_ = content_type.find("text/event-stream") != std::string::npos;
         response_->begin_chunked(status, content_type);
     }
 
@@ -291,6 +396,7 @@ private:
     void flush_buffered_as_stream() {
         if (!buffering_) return;
         buffering_ = false;
+        sse_stream_ = buffered_ct_.find("text/event-stream") != std::string::npos;
         response_->begin_chunked(buffered_status_, buffered_ct_);
         if (!buffered_body_.empty()) response_->write_chunk(buffered_body_);
         buffered_body_.clear();
@@ -321,7 +427,13 @@ private:
                 note_success();
                 track_attempt(effective, true);
                 metrics_.note_end(true);
-                response_->send_raw(buffered_status_, buffered_ct_, std::move(buffered_body_));
+                if (buffered_ct_.find("text/event-stream") != std::string::npos) {
+                    // 客户端要 JSON，上游却回的 SSE：聚合后再回，形状才对得上。
+                    response_->send_json(buffered_status_,
+                                         aggregate_sse_to_json(buffered_body_, requested_model_));
+                } else {
+                    response_->send_raw(buffered_status_, buffered_ct_, std::move(buffered_body_));
+                }
             } else {
                 router_->note_failure(current_, 0, true);
                 track_attempt(0, false);
@@ -346,6 +458,11 @@ private:
                 track_attempt(0, false);
                 metrics_.note_end(false);
                 LOG_WARN("{} 流式传输中断：{}", current_.provider_name, error);
+            }
+            if (curl_ok && sse_stream_ && !saw_done_) {
+                // 上游没收尾帧时补一个：OpenAI 兼容协议以 "data: [DONE]" 结束流，
+                // 没有它客户端只能等连接断开才知道流结束了。
+                response_->write_chunk("data: [DONE]\n\n");
             }
             response_->end_chunked();
             return;
@@ -492,6 +609,14 @@ private:
 
     Candidate           current_;
     bool                committed_        = false;
+    /// 客户端要的是流式吗？不要的话上游即使回 SSE 也要聚合回 JSON。
+    bool                client_stream_    = false;
+    /// 当前应答是不是 SSE 流：决定流结束时要不要补 [DONE] 收尾帧。
+    bool                sse_stream_       = false;
+    /// 上游是不是已经自己发过 "data: [DONE]"，发过就不再补。
+    bool                saw_done_         = false;
+    /// 流末尾的一小段尾巴，用来识别被拆到两个 chunk 里的 [DONE]。
+    std::string         done_tail_;
     /// 2xx 但不是 SSE：正文先攒进 buffered_body_，收完再一次性写出。
     bool                buffering_        = false;
     int                 buffered_status_  = 0;

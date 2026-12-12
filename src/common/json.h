@@ -32,4 +32,11 @@ bool json_replace_top_string(std::string& body, std::string_view key, std::strin
 /// 用来读上游 /models 响应里的 `data[].id`；不解析数组结构，够简单也够快。
 std::vector<std::string> json_collect_strings(std::string_view body, std::string_view key);
 
+/// 在任意层级里找第一个 `"key":"value"`（字符串值）。
+/// SSE 分片里的 content / role 都在嵌套位置，top-level 那套取不到。
+bool json_find_string(std::string_view body, std::string_view key, std::string& value);
+
+/// 在任意层级里找第一个 `"key":123`（整数字段）。
+bool json_find_int(std::string_view body, std::string_view key, long& value);
+
 } // namespace slapi
