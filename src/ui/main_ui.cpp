@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -29,7 +30,47 @@
 // ---------------------------------------------------------------------------
 namespace {
 
+// UI 全局状态：主题切换、SDL 窗口句柄。
+bool        g_light_theme = false;
+SDL_Window* g_window       = nullptr;
+
+/// 亮色主题：窗口/表格/文本三层配色，够清楚又不刺眼。
+void ApplyLightTheme() {
+    ImVec4* c = ImGui::GetStyle().Colors;
+    c[ImGuiCol_WindowBg]             = ImVec4(0.94f, 0.95f, 0.96f, 1.00f);
+    c[ImGuiCol_ChildBg]              = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
+    c[ImGuiCol_PopupBg]              = ImVec4(1.00f, 1.00f, 1.00f, 0.98f);
+    c[ImGuiCol_Border]               = ImVec4(0.75f, 0.77f, 0.80f, 0.60f);
+    c[ImGuiCol_FrameBg]              = ImVec4(0.90f, 0.91f, 0.93f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.84f, 0.87f, 0.92f, 1.00f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(0.78f, 0.82f, 0.88f, 1.00f);
+    c[ImGuiCol_TitleBg]              = ImVec4(0.88f, 0.89f, 0.92f, 1.00f);
+    c[ImGuiCol_TitleBgActive]        = ImVec4(0.84f, 0.87f, 0.92f, 1.00f);
+    c[ImGuiCol_MenuBarBg]            = ImVec4(0.90f, 0.91f, 0.94f, 1.00f);
+    c[ImGuiCol_ScrollbarBg]          = ImVec4(0.92f, 0.93f, 0.95f, 1.00f);
+    c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.70f, 0.72f, 0.76f, 1.00f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.58f, 0.61f, 0.66f, 1.00f);
+    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(0.46f, 0.49f, 0.55f, 1.00f);
+    c[ImGuiCol_Button]               = ImVec4(0.85f, 0.88f, 0.93f, 1.00f);
+    c[ImGuiCol_ButtonHovered]        = ImVec4(0.78f, 0.83f, 0.90f, 1.00f);
+    c[ImGuiCol_ButtonActive]         = ImVec4(0.70f, 0.76f, 0.86f, 1.00f);
+    c[ImGuiCol_Header]               = ImVec4(0.85f, 0.88f, 0.93f, 1.00f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(0.78f, 0.83f, 0.90f, 1.00f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(0.70f, 0.76f, 0.86f, 1.00f);
+    c[ImGuiCol_Text]                 = ImVec4(0.13f, 0.14f, 0.16f, 1.00f);
+    c[ImGuiCol_TextDisabled]         = ImVec4(0.50f, 0.52f, 0.56f, 1.00f);
+    c[ImGuiCol_TableHeaderBg]        = ImVec4(0.88f, 0.89f, 0.92f, 1.00f);
+    c[ImGuiCol_TableBorderStrong]    = ImVec4(0.78f, 0.80f, 0.84f, 1.00f);
+    c[ImGuiCol_TableBorderLight]     = ImVec4(0.88f, 0.89f, 0.92f, 1.00f);
+    c[ImGuiCol_TableRowBg]           = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TableRowBgAlt]        = ImVec4(0, 0, 0, 0.02f);
+}
+
 void ApplyTheme() {
+    if (g_light_theme) {
+        ApplyLightTheme();
+        return;
+    }
     ImGuiStyle& s      = ImGui::GetStyle();
     s.WindowRounding   = 8.0f;
     s.FrameRounding    = 4.0f;
@@ -77,6 +118,7 @@ void ApplyTheme() {
 struct Meta {
     std::string version = "?";
     long        uptime_s = 0;
+    long        port     = 0;
     long        requests = 0;
     long        ok       = 0;
     long        fail     = 0;
@@ -101,68 +143,138 @@ struct RecRow {
     bool ok     = false;
 };
 
+/// 实时模型指标（/api/stats 的 #models 段）：模型 -> 次数 / 错误数 / 平均首字延迟。
+struct ModelRow {
+    std::string model;
+    long        count    = 0;
+    long        err      = 0;
+    long        avg_ttfb = 0;
+};
+
+/// 调用历史里按天的一行。
+struct HistDay {
+    std::string date;
+    long        requests = 0;
+    long        ok       = 0;
+    long        fail     = 0;
+    long        tokens   = 0;
+};
+
+/// 调用历史里按上游 / 按模型的汇总行。
+struct HistGroup {
+    std::string name;
+    long        requests = 0;
+    long        ok       = 0;
+    long        fail     = 0;
+    long        tokens   = 0;
+    long        avg_ttfb = 0;
+};
+
+/// 调用历史总量。
+struct HistTotal {
+    long        days     = 0;
+    long        requests = 0;
+    long        ok       = 0;
+    long        fail     = 0;
+    long        tokens   = 0;
+};
+
 struct Snapshot {
     Meta                  meta;
     std::vector<ProvRow>  provs;
     std::vector<RecRow>   recs;
-    bool                  connected = false;
+    std::vector<ModelRow> models;
+    HistTotal             hist_total;
+    std::vector<HistDay>  hist_daily;
+    std::vector<HistGroup> hist_provs;
+    std::vector<HistGroup> hist_models;
+    bool                  connected  = false;
+    bool                  hist_ok    = false;
     std::string           error;
+    long long             updated_at = 0;
 };
 
 std::mutex              g_snap_mu;
 Snapshot                g_snapshot;
 std::atomic<bool>       g_poll_stop{false};
 
-// parse_stats 的定义在文件后部，这里先声明，供轮询线程使用。
-void parse_stats(const std::string& body, Meta& meta,
-                 std::vector<ProvRow>& provs, std::vector<RecRow>& recs);
+// parse_stats / parse_history 的定义在文件后部，这里先声明，供轮询线程使用。
+void parse_stats(const std::string& body, Snapshot& snap);
+void parse_history(const std::string& body, HistTotal& total,
+                   std::vector<HistDay>& daily, std::vector<HistGroup>& provs,
+                   std::vector<HistGroup>& models);
+
+// 轮询开关：暂停时保留上一帧数据，force 用于 F5 立刻重取。
+std::atomic<bool>       g_pause{false};
+std::atomic<bool>       g_force_refresh{false};
 
 size_t CurlWriteCb(char* ptr, size_t size, size_t nmemb, std::string* buf) {
     buf->append(ptr, size * nmemb);
     return size * nmemb;
 }
 
+/// 拉一个 GET 接口，body 收正文，http_code 回状态码。
+bool Fetch(CURL* curl, const std::string& url, const std::string& token,
+           long& http_code, std::string& body) {
+    body.clear();
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 2000L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1000L);
+
+    struct curl_slist* headers = nullptr;
+    if (!token.empty()) {
+        std::string auth = "Authorization: Bearer " + token;
+        headers = curl_slist_append(nullptr, auth.c_str());
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    }
+
+    CURLcode res = curl_easy_perform(curl);
+    if (headers) curl_slist_free_all(headers);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    return res == CURLE_OK;
+}
+
 void PollThread(int port, const std::string& token) {
     CURL* curl = curl_easy_init();
     if (!curl) return;
 
-    std::string url = "http://127.0.0.1:" + std::to_string(port) + "/api/stats?format=tsv";
+    const std::string base = "http://127.0.0.1:" + std::to_string(port);
 
     while (!g_poll_stop.load()) {
-        std::string body;
-        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCb);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 2000L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1000L);
+        if (!g_pause.load()) {
+            long        code = 0;
+            std::string body;
 
-        struct curl_slist* headers = nullptr;
-        if (!token.empty()) {
-            std::string auth = "Authorization: Bearer " + token;
-            headers = curl_slist_append(nullptr, auth.c_str());
-            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+            Snapshot snap;
+            if (Fetch(curl, base + "/api/stats?format=tsv", token, code, body) && code == 200) {
+                parse_stats(body, snap);
+                snap.connected = true;
+                snap.updated_at = (long long)std::time(nullptr);
+            } else if (code == 401) {
+                snap.error = "需要 token · 启动时加 --token <与核心一致的 token>";
+            } else {
+                snap.error = "核心未连接 · 请先启动 SimpleLLMAPI";
+            }
+
+            // 历史接口要状态库开着才有数据；没有也不影响实时面板。
+            long        hcode = 0;
+            std::string hbody;
+            if (snap.connected &&
+                Fetch(curl, base + "/api/history?days=7&format=tsv", token, hcode, hbody) &&
+                hcode == 200) {
+                parse_history(hbody, snap.hist_total, snap.hist_daily, snap.hist_provs,
+                              snap.hist_models);
+                snap.hist_ok = true;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_snap_mu);
+                g_snapshot = std::move(snap);
+            }
         }
-
-        CURLcode res = curl_easy_perform(curl);
-        if (headers) curl_slist_free_all(headers);
-
-        long http_code = 0;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-
-        Snapshot snap;
-        if (res == CURLE_OK && http_code == 200) {
-            parse_stats(body, snap.meta, snap.provs, snap.recs);
-            snap.connected = true;
-        } else if (http_code == 401) {
-            snap.error = "需要 token · 启动时加 --token <与核心一致的 token>";
-        } else {
-            snap.error = "核心未连接 · 请先启动 SimpleLLMAPI";
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(g_snap_mu);
-            g_snapshot = std::move(snap);
-        }
+        g_force_refresh.store(false);
 
         for (int i = 0; i < 14 && !g_poll_stop.load(); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -195,13 +307,13 @@ std::vector<std::string> SplitTabs(const std::string& line) {
 
 long ToLong(const std::string& s) { return std::atol(s.c_str()); }
 
-void parse_stats(const std::string& body, Meta& meta,
-                 std::vector<ProvRow>& provs, std::vector<RecRow>& recs) {
+void parse_stats(const std::string& body, Snapshot& snap) {
     std::istringstream in(body);
     std::string line;
     int section = 0;
 
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         if (line[0] == '#') {
             if (line == "#providers") section = 1;
@@ -214,12 +326,13 @@ void parse_stats(const std::string& body, Meta& meta,
         auto f = SplitTabs(line);
 
         if (section == 0 && f.size() >= 2) {
-            if      (f[0] == "version")   meta.version   = f[1];
-            else if (f[0] == "uptime_s")  meta.uptime_s  = ToLong(f[1]);
-            else if (f[0] == "requests")  meta.requests  = ToLong(f[1]);
-            else if (f[0] == "ok")        meta.ok        = ToLong(f[1]);
-            else if (f[0] == "fail")      meta.fail      = ToLong(f[1]);
-            else if (f[0] == "tokens")    meta.tokens    = ToLong(f[1]);
+            if      (f[0] == "version")   snap.meta.version   = f[1];
+            else if (f[0] == "uptime_s")  snap.meta.uptime_s  = ToLong(f[1]);
+            else if (f[0] == "port")      snap.meta.port      = ToLong(f[1]);
+            else if (f[0] == "requests")  snap.meta.requests  = ToLong(f[1]);
+            else if (f[0] == "ok")        snap.meta.ok        = ToLong(f[1]);
+            else if (f[0] == "fail")      snap.meta.fail      = ToLong(f[1]);
+            else if (f[0] == "tokens")    snap.meta.tokens    = ToLong(f[1]);
             continue;
         }
 
@@ -243,7 +356,17 @@ void parse_stats(const std::string& body, Meta& meta,
                 p.tpm_used  = (int)ToLong(f[13]);
                 p.tpm_limit = (int)ToLong(f[14]);
             }
-            provs.push_back(std::move(p));
+            snap.provs.push_back(std::move(p));
+        }
+
+        if (section == 2) {
+            if (f[0] == "model" || f.size() < 4) continue;
+            ModelRow m;
+            m.model    = f[0];
+            m.count    = ToLong(f[1]);
+            m.err      = ToLong(f[2]);
+            m.avg_ttfb = ToLong(f[3]);
+            snap.models.push_back(std::move(m));
         }
 
         if (section == 3) {
@@ -255,7 +378,74 @@ void parse_stats(const std::string& body, Meta& meta,
             r.status   = (int)ToLong(f[3]);
             r.ttfb     = ToLong(f[4]);
             r.ok       = ToLong(f[5]) != 0;
-            recs.push_back(std::move(r));
+            snap.recs.push_back(std::move(r));
+        }
+    }
+}
+
+void parse_history(const std::string& body, HistTotal& total,
+                   std::vector<HistDay>& daily, std::vector<HistGroup>& provs,
+                   std::vector<HistGroup>& models) {
+    std::istringstream in(body);
+    std::string line;
+    int section = 0;
+
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            if (line == "#total") section = 1;
+            else if (line == "#daily") section = 2;
+            else if (line == "#providers") section = 3;
+            else if (line == "#models") section = 4;
+            else section = 0;
+            continue;
+        }
+
+        auto f = SplitTabs(line);
+
+        if (section == 1 && f.size() >= 2) {
+            if      (f[0] == "days")     total.days     = ToLong(f[1]);
+            else if (f[0] == "requests") total.requests = ToLong(f[1]);
+            else if (f[0] == "ok")       total.ok       = ToLong(f[1]);
+            else if (f[0] == "fail")     total.fail     = ToLong(f[1]);
+            else if (f[0] == "tokens")   total.tokens   = ToLong(f[1]);
+            continue;
+        }
+
+        if (section == 2 && f.size() >= 5) {
+            if (f[0] == "date") continue;
+            HistDay d;
+            d.date     = f[0];
+            d.requests = ToLong(f[1]);
+            d.ok       = ToLong(f[2]);
+            d.fail     = ToLong(f[3]);
+            d.tokens   = ToLong(f[4]);
+            daily.push_back(std::move(d));
+        }
+
+        if (section == 3 && f.size() >= 6) {
+            if (f[0] == "provider") continue;
+            HistGroup g;
+            g.name     = f[0];
+            g.requests = ToLong(f[1]);
+            g.ok       = ToLong(f[2]);
+            g.fail     = ToLong(f[3]);
+            g.tokens   = ToLong(f[4]);
+            g.avg_ttfb = ToLong(f[5]);
+            provs.push_back(std::move(g));
+        }
+
+        if (section == 4 && f.size() >= 6) {
+            if (f[0] == "model") continue;
+            HistGroup g;
+            g.name     = f[0];
+            g.requests = ToLong(f[1]);
+            g.ok       = ToLong(f[2]);
+            g.fail     = ToLong(f[3]);
+            g.tokens   = ToLong(f[4]);
+            g.avg_ttfb = ToLong(f[5]);
+            models.push_back(std::move(g));
         }
     }
 }
@@ -263,200 +453,420 @@ void parse_stats(const std::string& body, Meta& meta,
 // ---------------------------------------------------------------------------
 // UI 渲染
 // ---------------------------------------------------------------------------
-void RenderUI(int port, ImFont* title_font) {
+// ---------------------------------------------------------------------------
+
+// UI 渲染
+
+// ---------------------------------------------------------------------------
+
+/// 一张统计卡片：大号数值 + 名称 + 补充说明。
+
+void StatCard(const char* id, float width, const std::string& value,
+              const std::string& label, const std::string& hint, ImVec4 color) {
+    ImGui::BeginChild(id, ImVec2(width, 92), ImGuiChildFlags_Borders);
+    ImGui::TextColored(color, "%s", value.c_str());
+    ImGui::TextColored(ImVec4(0.58f, 0.60f, 0.66f, 1.0f), "%s", label.c_str());
+    if (!hint.empty())
+        ImGui::TextColored(ImVec4(0.42f, 0.44f, 0.49f, 1.0f), "%s", hint.c_str());
+    ImGui::EndChild();
+}
+/// 千分位，方便看大数字。
+std::string Human(long long n) {
+    const bool neg = n < 0;
+    const unsigned long long v = neg ? static_cast<unsigned long long>(-n)
+                                     : static_cast<unsigned long long>(n);
+    const std::string s = std::to_string(v);
+    std::string out;
+    int cnt = 0;
+    for (int i = static_cast<int>(s.size()) - 1; i >= 0; --i) {
+        out.push_back(s[i]);
+        if (++cnt % 3 == 0 && i > 0) out.push_back(',');
+    }
+    if (neg) out.push_back('-');
+    std::reverse(out.begin(), out.end());
+    return out;
+}
+/// 时间戳转 HH:MM:SS。
+std::string ClockText(long long epoch) {
+    if (epoch <= 0) return "-";
+    time_t tt = static_cast<time_t>(epoch);
+    struct tm lt {};
+#ifdef _WIN32
+    localtime_s(&lt, &tt);
+#else
+    localtime_r(&tt, &lt);
+#endif
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
+    return buf;
+}
+
+void ToggleFullscreen() {
+    if (!g_window) return;
+    const bool full = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
+    SDL_SetWindowFullscreen(g_window, !full);
+}
+
+void RenderUI(int port, ImFont* title_font, bool& running) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
-
-    ImGuiWindowFlags wf = ImGuiWindowFlags_NoResize
-                        | ImGuiWindowFlags_NoMove
+    ImGuiWindowFlags wf = ImGuiWindowFlags_NoMove
                         | ImGuiWindowFlags_NoCollapse
-                        | ImGuiWindowFlags_NoTitleBar
-                        | ImGuiWindowFlags_NoScrollbar
                         | ImGuiWindowFlags_NoBringToFrontOnFocus;
-
-    ImGui::Begin("##main", nullptr, wf);
-
+    ImGui::Begin("SimpleLLMAPI 控制台", nullptr, wf);
     Snapshot snap = GetSnapshot();
-
+    const std::string endpoint = "http://127.0.0.1:" + std::to_string(port) + "/v1";
+    // ── 快捷键 ──
+    ImGuiIO& io = ImGui::GetIO();
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false))
+        ImGui::SetClipboardText(endpoint.c_str());
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Q, false)) running = false;
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_W, false)) ToggleFullscreen();
+    if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) g_force_refresh.store(true);
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) g_pause = !g_pause;
     // ── 顶部信息条 ──
     {
         ImGui::PushFont(title_font);
         ImGui::TextUnformatted("SimpleLLMAPI");
         ImGui::PopFont();
-
-        ImGui::SameLine(0, 20);
-        ImGui::TextColored(ImVec4(0.55f, 0.75f, 1.0f, 1.0f),
-                           "http://127.0.0.1:%d/v1", port);
-
-        ImGui::SameLine(0, 20);
-        if (!snap.connected) {
-            ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.36f, 1.0f), "%s",
-                               snap.error.empty() ? "核心未连接" : snap.error.c_str());
+        ImGui::SameLine(0, 16);
+        if (snap.connected) {
+            ImGui::TextColored(ImVec4(0.46f, 0.75f, 0.47f, 1.0f), "● 已连接");
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.55f, 0.58f, 0.64f, 1.0f),
+                               "v%s · 端口 %ld · 更新于 %s",
+                               snap.meta.version.c_str(), snap.meta.port,
+                               ClockText(snap.updated_at).c_str());
         } else {
-            const Meta& m = snap.meta;
-            ImGui::Text("v%s · 运行 %ld 分钟 · 请求 %ld（成功 %ld / 失败 %ld）· 用量 %ld token",
-                        m.version.c_str(), m.uptime_s / 60, m.requests,
-                        m.ok, m.fail, m.tokens);
+            ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.36f, 1.0f), "● 未连接");
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.86f, 0.45f, 0.45f, 1.0f), "%s",
+                               snap.error.empty() ? "等待核心启动" : snap.error.c_str());
         }
-
-        ImGui::SameLine(0, 20);
-        if (ImGui::SmallButton("Copy Address")) {
-            char buf[64];
-            snprintf(buf, sizeof(buf), "http://127.0.0.1:%d/v1", port);
-            ImGui::SetClipboardText(buf);
+        ImGui::SameLine(0, 18);
+        if (ImGui::SmallButton("复制地址")) ImGui::SetClipboardText(endpoint.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton(g_pause.load() ? "继续刷新" : "暂停刷新")) g_pause = !g_pause;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("刷新")) g_force_refresh.store(true);
+        ImGui::SameLine();
+        if (ImGui::SmallButton(g_light_theme ? "暗色" : "亮色")) {
+            g_light_theme = !g_light_theme;
+            ApplyTheme();
         }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("最大化")) ToggleFullscreen();
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.40f, 0.42f, 0.47f, 1.0f),
+                           "Ctrl+C 复制 · 空格 暂停 · F5 刷新 · Ctrl+W 全屏 · Ctrl+Q 退出");
     }
-
+    ImGui::Separator();
+    // ── 统计卡片 ──
+    {
+        const long long req  = snap.meta.requests;
+        const long long ok   = snap.meta.ok;
+        const double   rate = req > 0 ? static_cast<double>(ok) / static_cast<double>(req) * 100.0 : 0.0;
+        int cooling = 0, disabled = 0, models = 0;
+        for (const auto& p : snap.provs) {
+            if (p.cooldown > 0) ++cooling;
+            if (p.disabled > 0) ++disabled;
+            models += p.models;
+        }
+        const ImVec4 kBlue(0.55f, 0.75f, 1.00f, 1.0f);
+        const ImVec4 kGreen(0.46f, 0.78f, 0.52f, 1.0f);
+        const ImVec4 kOrange(0.90f, 0.68f, 0.36f, 1.0f);
+        const ImVec4 kRed(0.88f, 0.45f, 0.45f, 1.0f);
+        char ratebuf[32];
+        snprintf(ratebuf, sizeof(ratebuf), "%.1f%%", rate);
+        // 五张卡片平铺一行：宽度必须显式给，0 宽会被排到窗口右侧看不见。
+        const float cw = (ImGui::GetContentRegionAvail().x - 4 * 8.0f) / 5.0f;
+        StatCard("##c1", cw, Human(req), "请求总数", "本次运行", kBlue);
+        ImGui::SameLine();
+        StatCard("##c2", cw, ratebuf, "成功率",
+                 std::to_string(ok) + " 成功 / " + std::to_string(snap.meta.fail) + " 失败",
+                 rate >= 99.0 ? kGreen : (rate >= 90.0 ? kOrange : kRed));
+        ImGui::SameLine();
+        StatCard("##c3", cw, Human(snap.meta.tokens), "Token 用量", "prompt + completion", kBlue);
+        ImGui::SameLine();
+        StatCard("##c4", cw, std::to_string(cooling), "冷却中的上游",
+                 disabled > 0 ? std::to_string(disabled) + " 家有密钥被停用" : "无停用密钥",
+                 cooling > 0 ? kOrange : kGreen);
+        ImGui::SameLine();
+        StatCard("##c5", cw, std::to_string(models), "可用模型",
+                 std::to_string(snap.provs.size()) + " 家上游 · " +
+                     std::to_string(snap.models.size()) + " 个有调用记录", kBlue);
+    }
     ImGui::Separator();
     ImGui::Spacing();
-
-    // ── 中间：左 provider 表，右最近请求 ──
-    float avail = ImGui::GetContentRegionAvail().x;
-    float left_w = avail * 0.55f - 6.0f;
-    float right_w = avail * 0.45f - 6.0f;
-
-    // ── 左：上游状态 ──
-    ImGui::BeginChild("##providers", ImVec2(left_w, 0), ImGuiChildFlags_Borders,
-                       ImGuiWindowFlags_None);
-    ImGui::TextUnformatted("上游状态");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (snap.connected && !snap.provs.empty()) {
-        ImGuiTableFlags tf = ImGuiTableFlags_Borders
-                           | ImGuiTableFlags_RowBg
-                           | ImGuiTableFlags_Resizable
-                           | ImGuiTableFlags_ScrollY;
-        if (ImGui::BeginTable("##pt", 6, tf)) {
-            ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Provider",  ImGuiTableColumnFlags_WidthFixed, 100.0f);
-            ImGui::TableSetupColumn("状态",      ImGuiTableColumnFlags_WidthFixed,  90.0f);
-            ImGui::TableSetupColumn("模型/密钥", ImGuiTableColumnFlags_WidthFixed,  75.0f);
-            ImGui::TableSetupColumn("成功/失败", ImGuiTableColumnFlags_WidthFixed,  80.0f);
-            ImGui::TableSetupColumn("延迟",      ImGuiTableColumnFlags_WidthFixed,  65.0f);
-            ImGui::TableSetupColumn("配额",      ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableHeadersRow();
-
-            for (const auto& p : snap.provs) {
-                std::string state;
-                if (p.disabled > 0)  state = "停用 " + std::to_string(p.disabled) + " 个密钥";
-                else if (p.cooldown > 0) state = "冷却 " + std::to_string(p.cooldown) + "s";
-                else state = "正常";
-
-                std::string quota = "不限";
-                if (p.rpm_limit > 0 || p.rpd_limit > 0 || p.tpm_limit > 0) {
-                    auto fmt_q = [](int u, int l) -> std::string {
-                        return l > 0 ? std::to_string(u) + "/" + std::to_string(l) : "-";
-                    };
-                    quota = fmt_q(p.rpm_used, p.rpm_limit) + " / "
-                          + fmt_q(p.rpd_used, p.rpd_limit) + " / "
-                          + fmt_q(p.tpm_used, p.tpm_limit);
+    // ── 页签 ──
+    if (ImGui::BeginTabBar("##tabs")) {
+        if (ImGui::BeginTabItem("实时")) {
+            const float avail  = ImGui::GetContentRegionAvail().x;
+            const float left_w = avail * 0.56f - 6.0f;
+            const float right_w = avail * 0.44f - 6.0f;
+            ImGui::BeginChild("##live_left", ImVec2(left_w, 0), ImGuiChildFlags_Borders);
+            ImGui::TextUnformatted("上游状态");
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.42f, 0.44f, 0.49f, 1.0f), "双击上游名可复制 base_url");
+            ImGui::Separator();
+            if (snap.connected && !snap.provs.empty()) {
+                ImGuiTableFlags tf = ImGuiTableFlags_Borders
+                                   | ImGuiTableFlags_RowBg
+                                   | ImGuiTableFlags_Resizable
+                                   | ImGuiTableFlags_ScrollY;
+                if (ImGui::BeginTable("##pt", 6, tf, ImVec2(0, ImGui::GetContentRegionAvail().y * 0.55f))) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("Provider",  ImGuiTableColumnFlags_WidthFixed, 100.0f);
+                    ImGui::TableSetupColumn("状态",      ImGuiTableColumnFlags_WidthFixed,  90.0f);
+                    ImGui::TableSetupColumn("模型/密钥", ImGuiTableColumnFlags_WidthFixed,  75.0f);
+                    ImGui::TableSetupColumn("成功/失败", ImGuiTableColumnFlags_WidthFixed,  80.0f);
+                    ImGui::TableSetupColumn("延迟",      ImGuiTableColumnFlags_WidthFixed,  65.0f);
+                    ImGui::TableSetupColumn("配额 rpm/rpd/tpm", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableHeadersRow();
+                    for (const auto& p : snap.provs) {
+                        std::string state;
+                        if (p.disabled > 0)  state = "停用 " + std::to_string(p.disabled) + " 个密钥";
+                        else if (p.cooldown > 0) state = "冷却 " + std::to_string(p.cooldown) + "s";
+                        else state = "正常";
+                        std::string quota = "不限";
+                        if (p.rpm_limit > 0 || p.rpd_limit > 0 || p.tpm_limit > 0) {
+                            auto fmt_q = [](long u, long l) -> std::string {
+                                return l > 0 ? std::to_string(u) + "/" + std::to_string(l) : "-";
+                            };
+                            quota = fmt_q(p.rpm_used, p.rpm_limit) + " / "
+                                  + fmt_q(p.rpd_used, p.rpd_limit) + " / "
+                                  + fmt_q(p.tpm_used, p.tpm_limit);
+                        }
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::Selectable("##pn", false,
+                            ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.8f, 1.0f, 1.0f));
+                        }
+                        ImGui::TextUnformatted(p.name.c_str());
+                        if (ImGui::IsItemHovered()) ImGui::PopStyleColor();
+                        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                            ImGui::IsItemHovered()) {
+                            ImGui::SetClipboardText(p.base.c_str());
+                        }
+                        ImGui::TableSetColumnIndex(1);
+                        if (p.cooldown > 0 || p.disabled > 0)
+                            ImGui::TextColored(ImVec4(0.86f, 0.55f, 0.36f, 1.0f), "%s", state.c_str());
+                        else
+                            ImGui::TextColored(ImVec4(0.46f, 0.75f, 0.47f, 1.0f), "%s", state.c_str());
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("%d / %d", p.models, p.keys);
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::Text("%d / %d", p.ok, p.fail);
+                        ImGui::TableSetColumnIndex(4);
+                        if (p.latency > 0) ImGui::Text("%d ms", p.latency);
+                        else ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f), "-");
+                        ImGui::TableSetColumnIndex(5);
+                        ImGui::TextUnformatted(quota.c_str());
+                    }
+                    ImGui::EndTable();
                 }
-
-                ImGui::TableNextRow(ImGuiTableRowFlags_None, 0);
-
-                ImGui::TableSetColumnIndex(0);
-                ImVec2 cp = ImGui::GetCursorPos();
-                ImGui::Selectable("", false,
-                    ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap);
-                if (ImGui::IsItemHovered()) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.8f, 1.0f, 1.0f));
+            } else {
+                ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f), "等待核心连接…");
+            }
+            ImGui::Separator();
+            ImGui::TextUnformatted("模型实时指标");
+            ImGui::Separator();
+            if (snap.connected && !snap.models.empty()) {
+                ImGuiTableFlags tf = ImGuiTableFlags_Borders
+                                   | ImGuiTableFlags_RowBg
+                                   | ImGuiTableFlags_ScrollY;
+                if (ImGui::BeginTable("##mt", 4, tf, ImVec2(0, 0))) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("模型",   ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("调用",   ImGuiTableColumnFlags_WidthFixed, 60.0f);
+                    ImGui::TableSetupColumn("错误",   ImGuiTableColumnFlags_WidthFixed, 60.0f);
+                    ImGui::TableSetupColumn("首字",   ImGuiTableColumnFlags_WidthFixed, 70.0f);
+                    ImGui::TableHeadersRow();
+                    for (const auto& m : snap.models) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(m.model.c_str());
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("%ld", m.count);
+                        ImGui::TableSetColumnIndex(2);
+                        if (m.err > 0)
+                            ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.36f, 1.0f), "%ld", m.err);
+                        else
+                            ImGui::Text("0");
+                        ImGui::TableSetColumnIndex(3);
+                        if (m.avg_ttfb > 0) ImGui::Text("%ld ms", m.avg_ttfb);
+                        else ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f), "-");
+                    }
+                    ImGui::EndTable();
                 }
-                ImGui::SetCursorPos(cp);
-                ImGui::TextUnformatted(p.name.c_str());
-                if (ImGui::IsItemHovered()) ImGui::PopStyleColor();
-
-                ImGui::TableSetColumnIndex(1);
-                if (p.cooldown > 0 || p.disabled > 0)
-                    ImGui::TextColored(ImVec4(0.86f, 0.55f, 0.36f, 1.0f), "%s", state.c_str());
-                else
-                    ImGui::TextColored(ImVec4(0.46f, 0.75f, 0.47f, 1.0f), "%s", state.c_str());
-
-                ImGui::TableSetColumnIndex(2);
-                ImGui::Text("%d / %d", p.models, p.keys);
-
-                ImGui::TableSetColumnIndex(3);
-                ImGui::Text("%d / %d", p.ok, p.fail);
-
-                ImGui::TableSetColumnIndex(4);
-                if (p.latency > 0) ImGui::Text("%d ms", p.latency);
-                else ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f), "-");
-
-                ImGui::TableSetColumnIndex(5);
-                ImGui::TextUnformatted(quota.c_str());
+            } else {
+                ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f), "暂无模型调用记录");
             }
-            ImGui::EndTable();
-        }
-    } else {
-        ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f), "等待核心连接…");
-    }
-    ImGui::EndChild();
-
-    ImGui::SameLine();
-
-    // ── 右：最近请求 ──
-    ImGui::BeginChild("##recent", ImVec2(right_w, 0), ImGuiChildFlags_Borders,
-                       ImGuiWindowFlags_None);
-    ImGui::TextUnformatted("最近请求");
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (snap.connected && !snap.recs.empty()) {
-        ImGuiTableFlags tf = ImGuiTableFlags_Borders
-                           | ImGuiTableFlags_RowBg
-                           | ImGuiTableFlags_Resizable
-                           | ImGuiTableFlags_ScrollY;
-        if (ImGui::BeginTable("##rt", 4, tf)) {
-            ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("时间",        ImGuiTableColumnFlags_WidthFixed,  70.0f);
-            ImGui::TableSetupColumn("上游 / 模型", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("状态",        ImGuiTableColumnFlags_WidthFixed,  70.0f);
-            ImGui::TableSetupColumn("首字",        ImGuiTableColumnFlags_WidthFixed,  60.0f);
-            ImGui::TableHeadersRow();
-
-            for (const auto& r : snap.recs) {
-                time_t tt = (time_t)r.ts;
-                struct tm lt {};
-#ifdef _WIN32
-                localtime_s(&lt, &tt);
-#else
-                localtime_r(&tt, &lt);
-#endif
-                char tb[16];
-                snprintf(tb, sizeof(tb), "%02d:%02d:%02d",
-                         lt.tm_hour, lt.tm_min, lt.tm_sec);
-
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::TextUnformatted(tb);
-                ImGui::TableSetColumnIndex(1);
-                ImGui::Text("%s · %s", r.provider.c_str(), r.model.c_str());
-                ImGui::TableSetColumnIndex(2);
-                if (r.ok) ImGui::Text("%d", r.status);
-                else ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.36f, 1.0f),
-                                        "%d 失败", r.status);
-                ImGui::TableSetColumnIndex(3);
-                ImGui::Text("%ld", r.ttfb);
+            ImGui::EndChild();
+            ImGui::SameLine();
+            ImGui::BeginChild("##live_right", ImVec2(right_w, 0), ImGuiChildFlags_Borders);
+            ImGui::TextUnformatted("最近请求");
+            ImGui::Separator();
+            if (snap.connected && !snap.recs.empty()) {
+                ImGuiTableFlags tf = ImGuiTableFlags_Borders
+                                   | ImGuiTableFlags_RowBg
+                                   | ImGuiTableFlags_Resizable
+                                   | ImGuiTableFlags_ScrollY;
+                if (ImGui::BeginTable("##rt", 4, tf)) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("时间",        ImGuiTableColumnFlags_WidthFixed,  70.0f);
+                    ImGui::TableSetupColumn("上游 / 模型", ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("状态",        ImGuiTableColumnFlags_WidthFixed,  70.0f);
+                    ImGui::TableSetupColumn("首字",        ImGuiTableColumnFlags_WidthFixed,  60.0f);
+                    ImGui::TableHeadersRow();
+                    for (const auto& r : snap.recs) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(ClockText(r.ts).c_str());
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("%s · %s", r.provider.c_str(), r.model.c_str());
+                        ImGui::TableSetColumnIndex(2);
+                        if (r.ok)
+                            ImGui::TextColored(ImVec4(0.46f, 0.75f, 0.47f, 1.0f), "%d", r.status);
+                        else
+                            ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.36f, 1.0f), "%d 失败", r.status);
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::Text("%ld", r.ttfb);
+                    }
+                    ImGui::EndTable();
+                }
+            } else {
+                ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f), "暂无请求");
             }
-            ImGui::EndTable();
+            ImGui::EndChild();
+            ImGui::EndTabItem();
         }
-    } else {
-        ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f), "暂无请求");
+        if (ImGui::BeginTabItem("历史")) {
+            if (!snap.hist_ok) {
+                ImGui::TextColored(ImVec4(0.86f, 0.55f, 0.36f, 1.0f),
+                                   "历史不可用：核心需开启状态库（state_db 不为 off）且至少有一条调用记录");
+            } else {
+                const HistTotal& t = snap.hist_total;
+                ImGui::Text("近 %ld 天 · 请求 %s · 成功 %s · 失败 %s · token %s",
+                            t.days, Human(t.requests).c_str(), Human(t.ok).c_str(),
+                            Human(t.fail).c_str(), Human(t.tokens).c_str());
+                ImGui::Separator();
+                const float w = ImGui::GetContentRegionAvail().x;
+                const float c1 = w / 3.0f - 8.0f;
+                const float c2 = w / 3.0f - 8.0f;
+                const float c3 = w / 3.0f;
+                ImGui::BeginChild("##h_day", ImVec2(c1, 0), ImGuiChildFlags_Borders);
+                ImGui::TextUnformatted("按天");
+                ImGui::Separator();
+                if (ImGui::BeginTable("##hd", 5,
+                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("日期",   ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("请求",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("成功",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("失败",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("Token", ImGuiTableColumnFlags_WidthFixed, 70.0f);
+                    ImGui::TableHeadersRow();
+                    for (const auto& d : snap.hist_daily) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(d.date.c_str());
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("%ld", d.requests);
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("%ld", d.ok);
+                        ImGui::TableSetColumnIndex(3);
+                        if (d.fail > 0) ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.36f, 1.0f), "%ld", d.fail);
+                        else ImGui::Text("0");
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::Text("%ld", d.tokens);
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndChild();
+                ImGui::SameLine();
+                ImGui::BeginChild("##h_prov", ImVec2(c2, 0), ImGuiChildFlags_Borders);
+                ImGui::TextUnformatted("按上游");
+                ImGui::Separator();
+                if (ImGui::BeginTable("##hp", 6,
+                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("上游",   ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("请求",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("成功",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("失败",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("Token", ImGuiTableColumnFlags_WidthFixed, 70.0f);
+                    ImGui::TableSetupColumn("首字",   ImGuiTableColumnFlags_WidthFixed, 60.0f);
+                    ImGui::TableHeadersRow();
+                    for (const auto& g : snap.hist_provs) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(g.name.c_str());
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("%ld", g.requests);
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("%ld", g.ok);
+                        ImGui::TableSetColumnIndex(3);
+                        if (g.fail > 0) ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.36f, 1.0f), "%ld", g.fail);
+                        else ImGui::Text("0");
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::Text("%ld", g.tokens);
+                        ImGui::TableSetColumnIndex(5);
+                        if (g.avg_ttfb > 0) ImGui::Text("%ld ms", g.avg_ttfb);
+                        else ImGui::Text("-");
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndChild();
+                ImGui::SameLine();
+                ImGui::BeginChild("##h_model", ImVec2(c3, 0), ImGuiChildFlags_Borders);
+                ImGui::TextUnformatted("按模型");
+                ImGui::Separator();
+                if (ImGui::BeginTable("##hm", 6,
+                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("模型",   ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("请求",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("成功",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("失败",   ImGuiTableColumnFlags_WidthFixed, 50.0f);
+                    ImGui::TableSetupColumn("Token", ImGuiTableColumnFlags_WidthFixed, 70.0f);
+                    ImGui::TableSetupColumn("首字",   ImGuiTableColumnFlags_WidthFixed, 60.0f);
+                    ImGui::TableHeadersRow();
+                    for (const auto& g : snap.hist_models) {
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(g.name.c_str());
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("%ld", g.requests);
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("%ld", g.ok);
+                        ImGui::TableSetColumnIndex(3);
+                        if (g.fail > 0) ImGui::TextColored(ImVec4(0.86f, 0.36f, 0.36f, 1.0f), "%ld", g.fail);
+                        else ImGui::Text("0");
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::Text("%ld", g.tokens);
+                        ImGui::TableSetColumnIndex(5);
+                        if (g.avg_ttfb > 0) ImGui::Text("%ld ms", g.avg_ttfb);
+                        else ImGui::Text("-");
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::EndChild();
+            }
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
     }
-    ImGui::EndChild();
-
     ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
     // ── 底部：延迟柱状图 ──
     {
         ImGui::BeginChild("##graph", ImVec2(0, 150), ImGuiChildFlags_Borders,
                            ImGuiWindowFlags_None);
         ImGui::TextUnformatted("最近上游尝试的首字延迟（ms）");
         ImGui::Spacing();
-
         if (snap.recs.empty()) {
             ImGui::TextColored(ImVec4(0.42f, 0.43f, 0.47f, 1.0f),
                                "暂无请求 · 等待第一个 chat/completions");
@@ -465,16 +875,13 @@ void RenderUI(int port, ImFont* title_font) {
             ImVec2 pmin = ImGui::GetCursorScreenPos();
             float cw = ImGui::GetContentRegionAvail().x;
             float ch = ImGui::GetContentRegionAvail().y - 18.0f;
-
             long peak = 200;
             for (const auto& r : snap.recs)
                 peak = std::max(peak, r.ttfb);
-
             int count = (int)snap.recs.size();
             int slot  = std::max(3, (int)cw / std::max(1, count));
             int bar_w = std::max(2, slot - 2);
             float bot = pmin.y + ch;
-
             for (int i = 0; i < count; ++i) {
                 float bh = std::max(2.0f, ch * (snap.recs[i].ttfb / (float)peak));
                 float x  = pmin.x + i * slot;
@@ -486,17 +893,14 @@ void RenderUI(int port, ImFont* title_font) {
                     ImVec2(x + bar_w, bot),
                     col, 2.0f);
             }
-
             ImGui::Dummy(ImVec2(cw, ch));
             ImGui::TextColored(ImVec4(0.43f, 0.45f, 0.49f, 1.0f),
                                "峰值 %ld ms", peak);
         }
         ImGui::EndChild();
     }
-
     ImGui::End();
 }
-
 } // anonymous namespace
 
 // ---------------------------------------------------------------------------
@@ -510,6 +914,8 @@ int main(int argc, char* argv[]) {
             port = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--token") == 0 && i + 1 < argc)
             token = argv[++i];
+        else if (std::strcmp(argv[i], "--light") == 0)
+            g_light_theme = true;   // 启动就用亮色主题
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -523,6 +929,8 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
     }
+
+    g_window = window;
 
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
@@ -565,7 +973,7 @@ int main(int argc, char* argv[]) {
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
-        RenderUI(port, title_font);
+        RenderUI(port, title_font, running);
 
         ImGui::Render();
         SDL_SetRenderDrawColor(renderer, 24, 26, 32, 255);
