@@ -1,0 +1,372 @@
+# SimpleLLMAPI
+
+把多家免费 LLM 端点聚合到一个 **OpenAI 兼容接口** 的本地网关。C++17 + wxWidgets，MIT。
+
+无需云服务、无 Electron、无 Node 运行时：一个几 MB 的原生进程，流式逐块透传，不缓冲。
+
+## 当前状态
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M0 | 工程骨架、构建体系、`/healthz` | 完成 |
+| M1 | 下游 HTTP 服务、上游 curl multi、SSE 断点透传、`/v1/models`、`/v1/chat/completions`、`model=auto` | 完成 |
+| M2 | 多 provider 打分路由、密钥池、rpm/rpd 配额、429/5xx/401 冷却、首 token 前自动换家 | 完成 |
+| M2.5 | 路由状态 SQLite 持久化（配额计数、冷却、密钥停用跨重启） | 完成 |
+| M3 | 状态接口 `/api/stats` + wxWidgets 控制台（provider 表、最近请求、延迟曲线） | 完成（界面待 Windows 实测） |
+| M3.5 | 下游 keep-alive 连接复用、`Transfer-Encoding: chunked` 请求体 | 完成 |
+| M3.6 | TPM 限流：prompt 预扣 + 上游 `usage` 结算，跨重启保留 | 完成 |
+| M3.7 | 下游背压（暂停上游）、客户端断开取消上游、上游卡死检测、批量写 | 完成 |
+| M3.8 | 本机入口鉴权：`server.api_token`，Bearer / `x-api-key`，恒定时间比较 | 完成 |
+| M3.9 | 配置热重载：文件变了就地换 provider/配额/token，状态不丢 | 完成 |
+| M4 | 模型目录自动发现 | 完成 |
+| M4 | 开机自启/服务定义：Linux systemd user unit 完成，Windows 计划任务提示 | 部分完成 |
+| M4.5 | 上游 HTTP/SOCKS 代理，可按 provider 覆盖或绕过 | 完成 |
+| M4.7 | 调用历史落库 + 原版 FreeLLMAPI 数据导入 + 历史聚合接口 | 完成 |
+| M4 | 托盘图标、Windows SCM 服务 | 待做（需要 Windows 侧编译验证） |
+
+## 两个可执行文件
+
+| 文件 | 作用 |
+|---|---|
+| `SimpleLLMAPI.exe` | 核心：HTTP 网关 + CLI，无界面，可单独部署 |
+| `SimpleLLMAPI-UI.exe` | wxWidgets 控制台：700ms 轮询 `/api/stats`，只管显示，不参与转发 |
+
+## 快速开始
+
+### 1. 配置
+
+把 `config/simplellmapi.example.toml` 复制到：
+
+- Windows：`%APPDATA%\SimpleLLMAPI\simplellmapi.toml`
+- Linux：`~/.config/simplellmapi/simplellmapi.toml`
+
+或者直接放在 exe 同目录，或用 `--config` 指定。
+
+```toml
+[server]
+bind = "127.0.0.1"
+port = 8787
+# 留空就放在配置文件同目录；填 "off" 关闭持久化
+state_db = ""
+# 下游鉴权 token：留空 = 不校验；配上之后除 /healthz 外都要带 token
+api_token = ""
+
+[[provider]]
+name     = "groq"
+base_url = "https://api.groq.com/openai/v1"
+models   = ["llama-3.1-8b-instant"]
+api_keys = ["gsk_主key", "gsk_备用key"]   # 密钥池，自动轮换
+priority = 1        # 越小越优先（硬规则）
+weight   = 1.0      # 同优先级内按权重×配额×成功率×延迟打分
+rpm      = 30       # 每分钟上限，0 不限
+rpd      = 14000    # 每天上限，0 不限
+tpm      = 6000     # 每分钟 token 上限，0 不限
+```
+
+`api_keys` 不写时会读环境变量 `SIMPLELLMAPI_GROQ_KEY`；单值 `api_key` 仍然支持，会自动并入密钥池。
+
+### 2. 启动
+
+```bash
+SimpleLLMAPI.exe doctor     # 先检查配置
+SimpleLLMAPI.exe serve      # 默认就是 serve
+```
+
+```
+INFO  SimpleLLMAPI 0.4.7 已启动
+INFO  API   : http://127.0.0.1:8787/v1
+INFO  鉴权  : 已启用（Bearer / x-api-key）      # 未配 api_token 时这行不出现
+INFO  上游  : groq -> https://api.groq.com/openai/v1 (1 个模型)
+```
+
+### 3. 接入任意 OpenAI 客户端
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="anything")
+# 配了 server.api_token 时，这里的 api_key 就填那个 token
+
+stream = client.chat.completions.create(
+    model="llama-3.1-8b-instant",   # 或 "auto"
+    messages=[{"role": "user", "content": "你好"}],
+    stream=True,
+)
+for chunk in stream:
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/healthz` | 存活与 provider 数量（唯一免鉴权的路径） |
+| GET | `/v1/models` | 所有已配置模型 |
+| POST | `/v1/chat/completions` | 支持 `stream: true`，上游 SSE 逐块透传 |
+| GET | `/api/stats` | 运行状态：provider 冷却/配额（rpm/rpd/tpm）/延迟、按模型统计、累计 token、最近 40 次尝试（JSON） |
+| GET | `/api/stats?format=tsv` | 同上，扁平 TSV，界面用这个（`text/tab-separated-values`） |
+| GET | `/api/history?days=N` | 调用历史聚合：总计 / 按天 / 按 provider / 按 model（默认 30 天，最多 365） |
+| GET | `/api/history?days=N&format=tsv` | 同上，扁平 TSV（`#total` / `#daily` / `#providers` / `#models` 四段） |
+| GET | `/` | 服务信息 |
+
+`model` 支持：
+
+- 具体模型名 —— 命中多个 provider 时按 priority/score 排序，逐个尝试
+- `auto` —— 所有已配置模型都进候选池，最新鲜、最便宜的先试
+
+一次请求内的失败处理：
+
+- 401/403 → 该密钥停用 1 小时，换下一家
+- 429 → 指数退避（5s 起，封顶 300s），同时作用于 key 和 provider
+- 5xx / 连不上 → 退避重试；同一家连续 3 次失败整家冷却 30s
+- 其它 4xx（如 400） → 客户端问题，原样透传不重试；`auto` 模式下除外（换家，最多 4 次）
+- 已经向下游吐过内容就不再回退，只收尾
+
+## 入口鉴权
+
+默认只绑 `127.0.0.1`，同机进程已经能直接调了。要让别的程序不能顺手用你的额度
+（或以后把 `bind` 改到 `0.0.0.0`），配一个 token：
+
+```toml
+[server]
+api_token = "sk-随便一串足够长的随机字符"
+```
+
+也可以不落文件，走环境变量：配置留空时读 `SIMPLELLMAPI_TOKEN`（开机脚本里注入更方便）。
+配置里写了就以配置为准。
+
+开启后**只有 `/healthz` 免鉴权**，其余路径（`/v1/*`、`/api/stats`、`/`）都要带：
+
+```bash
+curl -H "Authorization: Bearer sk-xxx" http://127.0.0.1:8787/v1/models
+curl -H "x-api-key: sk-xxx"              http://127.0.0.1:8787/v1/models
+```
+
+两种写法等价，`Bearer ` 前缀大小写不敏感。校验用恒定时间比较，不做长度短路；
+失败返回 401 `{"error":{"message":...,"type":"invalid_api_key"}}`。
+控制台要显示状态，启动时也带上同一个 token：`SimpleLLMAPI-UI.exe --token sk-xxx`；
+没带就只会显示"需要 token"。
+
+## 模型目录自动发现
+
+免费端点的模型清单换得比配置快。开这个开关，进程会定时 `GET {base_url}/models`
+（带 provider 的密钥），把上游有、配置里没写的模型并进路由表：
+
+```toml
+[server]
+discover_models   = true
+discover_interval = 600    # 秒，最小 30
+```
+
+- 启动后 5 秒先跑一轮，之后按间隔重复；拉取在单独线程里做，不占转发线程
+- **只做并集**：配置里手写的模型不会被删（有的上游 /models 漏报别名），
+  上游下线的模型也不移除，真路由到它时按上游错误照常处理
+- 每家单独拉，某家 401/超时只打一条 WARN，不影响其它 provider，也不影响转发
+- 发现到新模型会原子换一次路由表，配额/冷却照 M3.9 的方式接续过去
+- 失败重试就是下一轮，不做额外退避——目录拉取是低频操作，失败了也无害
+
+## 配置热重载
+
+改配置**不用重启**：进程每 2 秒比对一次配置文件的时间戳和大小，变了就重新解析并整体换掉
+provider 列表、配额、密钥池、`api_token`。Windows/Linux 同一套逻辑，不依赖 inotify。
+Linux 下也可以 `kill -HUP <pid>` 立刻触发（比等轮询快一点）。
+
+换配置时会做两件事：
+
+1. **状态接续**。旧路由器把（冷却剩余时间、rpm/rpd/tpm 计数、被停用的密钥、EWMA 延迟）
+   序列化出来，按 `provider 名 + 密钥指纹` 迁移到新路由器上；新配置里删掉的 provider 自然丢弃。
+   所以调顺序、加模型、换权重都不会让配额"清零重来"。
+2. **解析失败就退回**。TOML 写坏了只打一条 `WARN 配置重载失败，保留原配置`，旧配置继续服务，
+   不会因为一次手滑断开所有客户端。
+
+热重载的边界（这几项改了要重启，日志会提醒）：
+
+- `bind` / `port`：监听地址是启动时绑的
+- `state_db`：状态库句柄不重开
+- 已经在飞的请求按旧配置跑完，它的 token 结算落在旧路由器上（那一小段用量不计入新计数）
+
+进程内换的是 `shared_ptr`，正在处理的请求持着旧的配置和路由器，所以重载不会让任何请求悬空。
+
+## 上游代理
+
+免费端点经常在某些网络下直连不通，或者你想把所有上游流量统一收口到一个本地代理：
+
+```toml
+[server]
+proxy = "http://127.0.0.1:7897"     # 或 socks5h://127.0.0.1:1080
+```
+
+- 支持 `http://`、`https://`（代理本身走 TLS）、`socks5://`、`socks5h://`；
+  需要认证就写进 URL：`http://user:pass@127.0.0.1:7897`
+- `socks5h` 让代理做域名解析，`socks5` 是本地解析——需要"远程 DNS"时用前者
+- 按 provider 覆盖：
+
+```toml
+[[provider]]
+name = "cerebras"
+proxy = "socks5h://127.0.0.1:1080"   # 单独走另一个
+# 或者
+proxy = "off"                         # 这家直连，绕过全局代理（off/none/direct 都可以）
+```
+
+- 代理影响**所有出站**：chat 转发、模型目录自动发现
+- 代理改了热重载立即生效（候选在每次请求时按当前配置算代理）
+- 代理连不上时该次请求按传输错误处理：先按规则换下一家，全都失败就返回 502
+  ——不会偷偷退回直连，免得你以为流量走了代理其实裸奔
+
+## TPM 限流
+
+`tpm` 是每分钟 token 上限（按密钥计，多密钥各自独立，汇总到 provider 层展示）。
+
+免费端点通常同时限 req/min 和 tokens/min。只看请求数的话，一次长上下文就能撞限额，
+而 tpm 又是最容易被上游直接 429 的那一类。这里的做法是**先占后结算**：
+
+1. 请求进来先估算 prompt token（CJK 约 1 字 1 token，ASCII 约 3.5 字符 1 token），
+   再加上输出预留（客户端写的 `max_tokens` / `max_completion_tokens`，没写按 256），
+   先把额度占住 —— 不然几十个并发会同时看到"还剩很多"，一起冲过上限。
+2. 剩余额度连这次的 prompt 都装不下的 provider 直接跳过。预检只看 prompt，
+   不看输出预留，否则 tpm 小的账号会被一刀切成"永远没额度"。
+3. 请求结束就结算：上游给了 `usage`（`prompt_tokens`/`completion_tokens`，也认
+   `input_tokens`/`output_tokens`）就按真实值多退少补；流式不带 usage 时，按写出的
+   SSE 字节折算（每帧约 30~40 字节包装，所以按 0.05 token/字节，比真实值略高）。
+4. 4xx/5xx/连不上 —— 这条上游根本没产出内容，额度全额退还。
+
+单次预留封顶 `tpm/4`，避免一个 `max_tokens: 8192` 的请求独吞整分钟额度。
+窗口是滚动的 60 秒，计数随路由状态一起落库，重启后接着算。
+
+## 背压与断连
+
+慢客户端不该把整条流堆在内存里，客户端按 Esc 也不该让上游继续白跑。
+
+- 下游待写数据超过 **1MB** 就 `curl_easy_pause(CURLPAUSE_RECV)` 暂停该上游，降到 **512KB** 再恢复。
+  压力沿 TCP 窗口一路传导回上游，内存不再随输出长度增长。
+- 客户端断开（写失败）立刻 `cancel` 对应上游作业：mock 侧实测计划发 40000 帧，只发出 199 帧就被切断。
+- 客户端的取消不记成上游的失败（`status = -1`），不会误触发冷却。
+- 上游 **30 秒内一个字节都没进来**（`LOW_SPEED_LIMIT=1` / `LOW_SPEED_TIME=30`）判定卡死，按传输错误换家；
+  不设总超时，正常的长输出不受影响。
+- 客户端读得慢时，`outbox` 里堆着的小块会**合并成一次写**，少一堆 syscall。
+
+## 状态持久化
+
+路由状态存在 `simplellmapi-state.db`（SQLite，单表单行，WAL 模式）：
+
+- 存什么：每个 key 的 rpm/rpd/tpm 计数、窗口剩余时间、冷却剩余、失败/成功计数、EWMA 延迟、是否停用
+- 怎么写：内存里标脏，io 线程上 1 秒一次批量落盘，退出前再补一次；没有变化就不写
+- 怎么恢复：库里存的是"剩余时间"而不是绝对时间戳，所以系统时间被 NTP 调整也不会算错
+- 密钥只存 FNV-1a 指纹，不存明文
+- 库打不开、被占用、写失败都只记一条 WARN，自动降级为纯内存，不影响转发
+- 配置换成另一把 key 后，旧记录匹配不上就自然失效，不会串到新 key 上
+
+## 控制台
+
+`SimpleLLMAPI-UI.exe [--port 8787]`，只做展示：
+
+- 左侧 provider 表：状态（正常 / 冷却 Ns / 停用 N 个密钥）、成功失败数、延迟、rpm/rpd/tpm 已用
+- 右侧最近请求：时间、上游、模型、HTTP 状态、首字延迟
+- 底部延迟柱状图：绿色成功、红色失败，按峰值归一化
+- 顶部可一键复制 `http://127.0.0.1:8787/v1`
+
+取数是 700ms 一次的异步 HTTP（`wxWebRequest`），上一次没回来就跳过这一轮，界面线程不碰网络 IO。核心没启动时只显示"核心未连接"，不阻塞、不重试风暴。
+
+## 命令行
+
+```
+SimpleLLMAPI [serve] [--config <path>] [--port <n>] [--log-level trace|debug|info|warn|error]
+SimpleLLMAPI doctor
+SimpleLLMAPI import --from <freeapi.db> [--to <db>] [--dry-run]
+SimpleLLMAPI history [--days <n>] [--to <db>]
+SimpleLLMAPI --install-service [--config <path>] [--port <n>]
+SimpleLLMAPI --uninstall-service
+SimpleLLMAPI --version
+
+SimpleLLMAPI-UI [--port <n>] [--token <token>]
+```
+
+## 调用历史与数据迁移
+
+每次客户端请求在网关里都会留下**一行**历史（换家重试的中间尝试不单独记，否则"请求数"会虚高）：
+
+| 字段 | 说明 |
+|---|---|
+| `ts` | Unix 秒（UTC） |
+| `provider` / `model` | 最终命中的上游与实际使用的模型 |
+| `status` / `ok` | 上游 HTTP 状态；传输层失败为 0 |
+| `ttfb_ms` | 首字节延迟，失败为 0 |
+| `prompt_tokens` / `completion_tokens` | 有 `usage` 就用上游的，没有就按估算/字节折算 |
+| `source` / `src_id` | `live` 表示自己记的；导入的行带来源与源表行 id，用于去重 |
+
+写入是**攒批**的：记录先进内存队列（上限 4096 条，超了丢最老的），1 秒定时器批量落一个事务，
+进程退出时再 flush 一次。不配 `state_db` 就完全不记，也不占内存。
+
+```bash
+# 从原版 FreeLLMAPI 的库搬调用记录（源库只读打开，不动原数据）
+SimpleLLMAPI import --from ~/freellmapi/server/data/freeapi.db --dry-run   # 先看会导多少
+SimpleLLMAPI import --from ~/freellmapi/server/data/freeapi.db
+
+# 看统计（不启服务也能查）
+SimpleLLMAPI history --days 30
+```
+
+- 目标库默认取配置里的 `server.state_db`，也可 `--to` 指定；没有配置时 `--to` 必填。
+- 导入靠 `(source, src_id)` 唯一索引去重，**重复跑不会翻倍**，可以放心定期增量导。
+- `requests.status` 是字符串：`success/ok/completed/streamed` 或 3 位 HTTP 码算成功，其余算失败。
+- `created_at` 是 `datetime('now')` 的 UTC 文本，按 UTC 解析；按天聚合展示时换成本地时区。
+- 原版的 `api_keys` 是 AES-256-GCM 加密的，**不导入**（也没有明文可导），只在配置里重新填。
+
+## 开机自启 / 后台服务
+
+### Linux（systemd user unit）
+
+```bash
+SimpleLLMAPI --install-service --config ~/.config/simplellmapi/simplellmapi.toml
+```
+
+会写 `~/.config/systemd/user/simplellmapi.service`（`ExecStart` 是当前的绝对可执行路径，
+带 `Restart=on-failure`），并打印启用命令：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now simplellmapi.service
+sudo loginctl enable-linger $USER     # 想让它在登录之前就跑，加这个
+journalctl --user -u simplellmapi -f  # 看日志
+```
+
+token 之类不该写进 unit 的变量，放 `~/.config/simplellmapi/service.env`（可选文件，
+`EnvironmentFile=-` 的形式，不存在会被忽略）：
+
+```
+SIMPLELLMAPI_TOKEN=sk-xxx
+```
+
+`--uninstall-service` 只删 unit 文件，停服务和取消注册的命令会一并打印出来。
+
+### Windows
+
+服务需要可执行文件实现 SCM 入口（响应 start/stop 控制码），否则 `sc create` 起来会报 1053。
+这一块还没做，`--install-service` 在 Windows 上会打印登录自启的计划任务命令：
+
+```
+schtasks /create /tn "SimpleLLMAPI" /tr "\"C:\path\SimpleLLMAPI.exe\" serve --config \"...\"" /sc onlogon
+```
+
+## 构建
+
+见 [docs/build.md](docs/build.md)。Windows 用 VS2019 + vcpkg，Linux 用 FetchContent。
+
+## 已知限制（M4 部分完成）
+
+- 流式响应结束即关连接（客户端无法判断 SSE 何时结束），普通 JSON 响应可复用连接
+- 持久化只覆盖路由状态，不存请求日志和响应内容
+- TPM 的 prompt 估算把 JSON 结构也算进去了，短消息偏高（靠事后结算回正）；
+  流式没有 usage 时按字节折算，与真实用量有偏差
+- 背压按"下游待写字节"判断，单个超大响应不读时会一直暂停到客户端恢复或超时
+- 上游统一 HTTP/1.1，主动要求 `Accept-Encoding: identity`，避免中间层压缩导致首字延迟
+- 代理只决定"怎么出去"，不缓存、不改写请求；代理挂了就是连接失败（502），不会自动绕过
+- 鉴权是"单 token 全放行"，没有多用户、权限分级和撤销列表
+- 热重载不换 `bind`/`port`/`state_db`；在飞请求的 token 结算落在旧路由器上
+- 自动发现的模型只加不减；某家 `/models` 不可用时不会自动下线它的模型
+- Windows 侧还没有 SCM 入口和托盘图标（`--install-service` 只给计划任务命令）
+
+## 许可证
+
+MIT。第三方组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -1,0 +1,75 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vs2019-x64-release",
+      "displayName": "VS2019 x64 Release (vcpkg, 仅核心)",
+      "generator": "Visual Studio 16 2019",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/vs2019-x64-release",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_PLATFORM_TOOLSET": "v142",
+        "SIMPLELLMAPI_BUILD_UI": "OFF",
+        "SIMPLELLMAPI_FETCH_DEPS": "OFF"
+      }
+    },
+    {
+      "name": "vs2019-x64-release-ui",
+      "displayName": "VS2019 x64 Release (vcpkg, 含界面)",
+      "generator": "Visual Studio 16 2019",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/vs2019-x64-release-ui",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_PLATFORM_TOOLSET": "v142",
+        "VCPKG_MANIFEST_FEATURES": "ui",
+        "SIMPLELLMAPI_BUILD_UI": "ON",
+        "SIMPLELLMAPI_FETCH_DEPS": "OFF"
+      }
+    },
+    {
+      "name": "linux-release",
+      "displayName": "Linux Release (FetchContent)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/linux-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SIMPLELLMAPI_BUILD_UI": "OFF",
+        "SIMPLELLMAPI_FETCH_DEPS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vs2019-x64-release",
+      "configurePreset": "vs2019-x64-release",
+      "configuration": "Release",
+      "jobs": 8
+    },
+    {
+      "name": "vs2019-x64-release-ui",
+      "configurePreset": "vs2019-x64-release-ui",
+      "configuration": "Release",
+      "jobs": 8
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release",
+      "jobs": 8
+    }
+  ]
+}

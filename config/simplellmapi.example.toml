@@ -1,0 +1,75 @@
+# SimpleLLMAPI 示例配置
+#
+# 实际路径：
+#   Windows  %APPDATA%\SimpleLLMAPI\simplellmapi.toml
+#   Linux    ~/.config/simplellmapi/simplellmapi.toml
+# 也可以直接放在 exe 同级目录，或用 --config 指定。
+
+[server]
+bind             = "127.0.0.1"  # 只绑回环，Windows 不会弹防火墙
+port             = 8787
+max_header_bytes = 65536
+max_body_bytes   = 16777216
+
+# 路由状态库：冷却、配额计数、被停用的密钥都在这里，重启后自动接上。
+# 留空 = 与配置文件同目录的 simplellmapi-state.db；填 "off" 关闭持久化。
+state_db         = ""
+
+# 下游鉴权：留空 = 不校验（只绑回环时够用）。
+# 填了就要求除 /healthz 外的所有请求带 Authorization: Bearer <token> 或 x-api-key。
+# 留空时也会读环境变量 SIMPLELLMAPI_TOKEN，方便开机脚本注入而不落文件。
+api_token        = ""
+
+# 模型目录自动发现：开着就定时 GET 每家上游的 /models，把没写在下面的模型并进来。
+# 只做并集，不会删掉这里手写的；上游下线的模型也保持可用（路由到它时自然报错）。
+discover_models   = false
+discover_interval = 600   # 秒，最小 30
+
+# 上游代理：所有出站流量（chat 转发、模型目录发现）默认走这里。
+# 支持 http:// / https:// / socks5:// / socks5h://，带认证写进 URL。
+# 留空 = 直连。某家要单独走或绕过，在 [[provider]] 里再写 proxy。
+# proxy = "http://127.0.0.1:7897"
+
+# ---------------------------------------------------------------------------
+# 每个 [[provider]] 是一路上游。新增一家只要加一段，不用改代码。
+#
+# 路由顺序：priority 小的先上（硬规则）；同一 priority 内按
+# weight × 配额余量 × 历史成功率 × 延迟 打分排序。
+# 首选挂了（429/5xx/连不上）就自动换下一个候选，首 token 之后不再回退。
+# ---------------------------------------------------------------------------
+
+[[provider]]
+name     = "groq"
+base_url = "https://api.groq.com/openai/v1"
+models   = ["llama-3.1-8b-instant"]
+
+# 密钥池：同一家的多个 key 自动轮换，单个 key 被 401 停用不影响其他 key。
+api_keys = ["gsk_主key", "gsk_备用key"]
+
+weight   = 1.0   # 同级内的相对权重，越大越容易被选中
+priority = 1     # 越小越优先，主力配 1，兜底依次往后
+# proxy  = "off" # 这家绕过上面的全局代理；也可以填一个不同的代理地址
+rpm      = 30    # 每分钟请求上限，0 表示不限（按 provider 官方限额填）
+rpd      = 14000 # 每天请求上限，0 表示不限
+tpm      = 6000  # 每分钟 token 上限，0 表示不限。请求前按 prompt 估算预扣，
+                 # 结束后按上游返回的 usage 多退少补，服务重启也接得上。
+# 不写 api_keys 时会读环境变量 SIMPLELLMAPI_GROQ_KEY
+
+[[provider]]
+name     = "cerebras"
+base_url = "https://api.cerebras.ai/v1"
+api_key  = "csk-替换成你的密钥"
+models   = ["llama3.1-8b"]
+priority = 2
+rpm      = 30
+rpd      = 14000
+tpm      = 5000
+
+[[provider]]
+name     = "openrouter"
+base_url = "https://openrouter.ai/api/v1"
+api_keys = ["sk-or-替换成你的密钥"]
+models   = ["meta-llama/llama-3.1-8b-instruct:free"]
+priority = 3
+rpm      = 20
+tpm      = 4000

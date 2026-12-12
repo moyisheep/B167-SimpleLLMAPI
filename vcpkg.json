@@ -1,0 +1,25 @@
+{
+  "name": "simplellmapi",
+  "version-string": "0.4.7",
+  "description": "把多家免费 LLM 端点聚合到一个 OpenAI 兼容接口的本地网关",
+  "dependencies": [
+    "curl",
+    "asio",
+    "tomlplusplus",
+    "fmt",
+    "sqlite3"
+  ],
+  "features": {
+    "ui": {
+      "description": "SDL3 + Dear ImGui 控制台（SimpleLLMAPI-UI.exe）",
+      "dependencies": [
+        "sdl3",
+        "sdl3-ttf",
+        {
+          "name": "imgui",
+          "features": ["sdl3-binding", "sdl3-renderer-binding"]
+        }
+      ]
+    }
+  }
+}
