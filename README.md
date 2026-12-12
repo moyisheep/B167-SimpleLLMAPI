@@ -1,6 +1,6 @@
 # SimpleLLMAPI
 
-把多家免费 LLM 端点聚合到一个 **OpenAI 兼容接口** 的本地网关。C++17 + wxWidgets，MIT。
+把多家免费 LLM 端点聚合到一个 **OpenAI 兼容接口** 的本地网关。C++17 + SDL3/Dear ImGui，MIT。
 
 无需云服务、无 Electron、无 Node 运行时：一个几 MB 的原生进程，流式逐块透传，不缓冲。
 
@@ -12,7 +12,7 @@
 | M1 | 下游 HTTP 服务、上游 curl multi、SSE 断点透传、`/v1/models`、`/v1/chat/completions`、`model=auto` | 完成 |
 | M2 | 多 provider 打分路由、密钥池、rpm/rpd 配额、429/5xx/401 冷却、首 token 前自动换家 | 完成 |
 | M2.5 | 路由状态 SQLite 持久化（配额计数、冷却、密钥停用跨重启） | 完成 |
-| M3 | 状态接口 `/api/stats` + wxWidgets 控制台（provider 表、最近请求、延迟曲线） | 完成（界面待 Windows 实测） |
+| M3 | 状态接口 `/api/stats` + SDL3/Dear ImGui 控制台（provider 表、最近请求、延迟曲线） | 完成（Windows 实测通过） |
 | M3.5 | 下游 keep-alive 连接复用、`Transfer-Encoding: chunked` 请求体 | 完成 |
 | M3.6 | TPM 限流：prompt 预扣 + 上游 `usage` 结算，跨重启保留 | 完成 |
 | M3.7 | 下游背压（暂停上游）、客户端断开取消上游、上游卡死检测、批量写 | 完成 |
@@ -29,7 +29,7 @@
 | 文件 | 作用 |
 |---|---|
 | `SimpleLLMAPI.exe` | 核心：HTTP 网关 + CLI，无界面，可单独部署 |
-| `SimpleLLMAPI-UI.exe` | wxWidgets 控制台：700ms 轮询 `/api/stats`，只管显示，不参与转发 |
+| `SimpleLLMAPI-UI.exe` | SDL3 + Dear ImGui 控制台：700ms 轮询 `/api/stats`，只管显示，不参与转发 |
 
 ## 快速开始
 
@@ -266,7 +266,7 @@ proxy = "off"                         # 这家直连，绕过全局代理（off/
 - 底部延迟柱状图：绿色成功、红色失败，按峰值归一化
 - 顶部可一键复制 `http://127.0.0.1:8787/v1`
 
-取数是 700ms 一次的异步 HTTP（`wxWebRequest`），上一次没回来就跳过这一轮，界面线程不碰网络 IO。核心没启动时只显示"核心未连接"，不阻塞、不重试风暴。
+取数在独立线程里做：700ms 一次 HTTP（libcurl），拿到结果后加锁换掉快照；界面线程只读快照，不碰网络 IO。核心没启动时只显示"核心未连接"，不阻塞、不重试风暴。
 
 ## 命令行
 

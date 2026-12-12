@@ -14,7 +14,6 @@
       "description": "SDL3 + Dear ImGui 控制台（SimpleLLMAPI-UI.exe）",
       "dependencies": [
         "sdl3",
-        "sdl3-ttf",
         {
           "name": "imgui",
           "features": ["sdl3-binding", "sdl3-renderer-binding"]

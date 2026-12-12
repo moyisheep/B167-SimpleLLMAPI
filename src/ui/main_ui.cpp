@@ -8,7 +8,7 @@
 #include <imgui_impl_sdlrenderer3.h>
 
 #include <SDL3/SDL.h>
-#include <SDL3_ttf/SDL_ttf.h>
+#include <SDL3/SDL_main.h>   // Windows 下由 SDL 提供 WinMain 入口并解析命令行
 
 #include <curl/curl.h>
 
@@ -112,6 +112,10 @@ struct Snapshot {
 std::mutex              g_snap_mu;
 Snapshot                g_snapshot;
 std::atomic<bool>       g_poll_stop{false};
+
+// parse_stats 的定义在文件后部，这里先声明，供轮询线程使用。
+void parse_stats(const std::string& body, Meta& meta,
+                 std::vector<ProvRow>& provs, std::vector<RecRow>& recs);
 
 size_t CurlWriteCb(char* ptr, size_t size, size_t nmemb, std::string* buf) {
     buf->append(ptr, size * nmemb);
@@ -566,7 +570,7 @@ int main(int argc, char* argv[]) {
         ImGui::Render();
         SDL_SetRenderDrawColor(renderer, 24, 26, 32, 255);
         SDL_RenderClear(renderer);
-        ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData());
+        ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
         SDL_RenderPresent(renderer);
     }
 

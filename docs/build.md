@@ -54,9 +54,9 @@ cmake --preset vs2019-x64-release-ui
 cmake --build --preset vs2019-x64-release-ui
 ```
 
-额外会编译 wxWidgets，首次约 15–25 分钟。产物多一个 `SimpleLLMAPI-UI.exe`。
+额外会编译 SDL3 和 Dear ImGui（vcpkg 的 `sdl3` + `imgui`，带 `sdl3-binding` / `sdl3-renderer-binding`），首次约 10–20 分钟。产物多一个 `SimpleLLMAPI-UI.exe`。
 
-界面用 `wxWebRequest` 异步取 `/api/stats?format=tsv`，需要 wxWidgets 编译时启用 `wxUSE_WEBREQUEST`（vcpkg 的 `wxwidgets` 在 Windows 上默认走 WinHTTP，满足条件）。若你的 port 关了它，界面会编译失败在 `wx/webrequest.h` 这一行，重新安装 wxwidgets 或换 baseline 即可。
+界面用独立线程 + libcurl 轮询 `/api/stats?format=tsv`（700ms 一次），SDL3 负责窗口与渲染，Dear ImGui 负责控件与字体（中文用 `C:/Windows/Fonts/msyh.ttc`）。界面目标按 Windows 子系统编译，入口由 SDL3 的 `SDL_main.h` 提供（`WinMain`），`--port` / `--token` 命令行参数照常可用。
 
 启动顺序无所谓：先开 UI 会显示"核心未连接"，核心起来后 700ms 内自动接上。
 

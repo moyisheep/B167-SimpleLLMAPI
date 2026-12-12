@@ -33,7 +33,7 @@ if(MSVC AND CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_CONFIGURATION_TYPES "Release" CACHE STRING "仅 Release" FORCE)
 endif()
 
-option(SIMPLELLMAPI_BUILD_UI   "编译 wxWidgets 界面（SimpleLLMAPI-UI）" OFF)
+option(SIMPLELLMAPI_BUILD_UI   "编译 SDL3 + Dear ImGui 界面（SimpleLLMAPI-UI）" OFF)
 option(SIMPLELLMAPI_FETCH_DEPS "用 FetchContent 拉取依赖，而不是 vcpkg/find_path" OFF)
 
 # ---------------------------------------------------------------------------
@@ -172,14 +172,12 @@ set_target_properties(simplellmapi PROPERTIES
 # ---------------------------------------------------------------------------
 if(SIMPLELLMAPI_BUILD_UI)
     find_package(SDL3 CONFIG REQUIRED)
-    find_package(SDL3_ttf CONFIG REQUIRED)
     find_package(imgui CONFIG REQUIRED)
 
     add_executable(simplellmapi_ui WIN32 src/ui/main_ui.cpp)
     target_include_directories(simplellmapi_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(simplellmapi_ui PRIVATE
         SDL3::SDL3
-        SDL3_ttf::SDL3_ttf
         imgui::imgui
         CURL::libcurl
         slapi_compile_options
@@ -198,7 +196,7 @@ if(WIN32)
         RUNTIME_DEPENDENCY_SET slapi_runtime
         RUNTIME DESTINATION .)
 
-    # 把 libcurl / wx 等运行时 DLL 一并收集进发布目录，排除系统组件。
+    # 把 libcurl / SDL3 等运行时 DLL 一并收集进发布目录，排除系统组件。
     #
     # 排除正则必须匹配 Windows 真实的目录名大小写（System32 / WinSxS）：
     # 写成小写时正则匹配不上，kernel32.dll、ws2_32.dll、advapi32.dll 这些
