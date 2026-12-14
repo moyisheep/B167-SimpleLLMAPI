@@ -1,7 +1,7 @@
 ﻿// SimpleLLMAPI 控制台 — SDL3 + Dear ImGui
 //
-// 独立监控面板：每 700 ms 轮询核心的 /api/stats?format=tsv，
-// 展示上游状态表、最近请求列表、首字延迟柱状图。
+// 独立监控面板：约 1 秒轮询 /api/stats?format=tsv，
+// 历史数据（/api/history）仅在落库版本 history_rev 变化或切换时间范围时刷新。
 
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -297,6 +299,7 @@ struct Meta {
     std::string version = "?";
     long        uptime_s = 0;
     long        port     = 0;
+    long long   history_rev = 0;
     long        requests = 0;
     long        ok       = 0;
     long        fail     = 0;
@@ -329,32 +332,69 @@ struct ModelRow {
     long        avg_ttfb = 0;
 };
 
+/// 调用历史里按小时的一行。
+struct HistHour {
+    long long hour_ts = 0;
+    long long requests = 0, ok = 0, fail = 0;
+    long long prompt_tokens = 0, completion_tokens = 0, tokens = 0;
+    double    avg_ttfb = 0.0;
+};
+
 /// 调用历史里按天的一行。
 struct HistDay {
     std::string date;
-    long        requests = 0;
-    long        ok       = 0;
-    long        fail     = 0;
-    long        tokens   = 0;
+    long long requests = 0, ok = 0, fail = 0;
+    long long prompt_tokens = 0, completion_tokens = 0, tokens = 0;
+    double    avg_ttfb = 0.0;
 };
 
 /// 调用历史里按上游 / 按模型的汇总行。
 struct HistGroup {
     std::string name;
-    long        requests = 0;
-    long        ok       = 0;
-    long        fail     = 0;
-    long        tokens   = 0;
-    long        avg_ttfb = 0;
+    long long requests = 0, ok = 0, fail = 0;
+    long long prompt_tokens = 0, completion_tokens = 0, tokens = 0;
+    double    avg_ttfb = 0.0, p50_ttfb = 0.0, p95_ttfb = 0.0;
+};
+
+struct HistLat {
+    long long lo_ms = 0, hi_ms = 0, count = 0;
 };
 
 /// 调用历史总量。
 struct HistTotal {
-    long        days     = 0;
-    long        requests = 0;
-    long        ok       = 0;
-    long        fail     = 0;
-    long        tokens   = 0;
+    std::string range = "30d";
+    int         days = 0;
+    long long   rev = 0, from_ts = 0, to_ts = 0;
+    long long   requests = 0, ok = 0, fail = 0;
+    long long   prompt_tokens = 0, completion_tokens = 0, tokens = 0;
+    double      avg_ttfb = 0.0, p50_ttfb = 0.0, p95_ttfb = 0.0;
+    int         active_providers = 0, active_models = 0;
+};
+
+struct HistData {
+    HistTotal total;
+    std::vector<HistHour>  hours;
+    std::vector<HistDay>   daily;
+    std::vector<HistGroup> provs;
+    std::vector<HistGroup> models;
+    std::vector<HistLat>   latency;
+};
+
+/// 历史明细的一条请求记录（/api/history/records）。
+struct HistRec {
+    long long   ts = 0;
+    std::string provider, model;
+    int         status = 0;
+    bool        ok = false;
+    int         ttfb_ms = 0;
+    long long   prompt_tokens = 0, completion_tokens = 0;
+    std::string source;
+};
+
+struct HistRecPage {
+    long long total = 0;
+    int limit = 0, offset = 0;
+    std::vector<HistRec> rows;
 };
 
 struct Snapshot {
@@ -362,10 +402,7 @@ struct Snapshot {
     std::vector<ProvRow>  provs;
     std::vector<RecRow>   recs;
     std::vector<ModelRow> models;
-    HistTotal             hist_total;
-    std::vector<HistDay>  hist_daily;
-    std::vector<HistGroup> hist_provs;
-    std::vector<HistGroup> hist_models;
+    HistData              hist;
     std::vector<std::string> catalog;    // /v1/models 的可用模型目录
     bool                  connected  = false;
     bool                  hist_ok    = false;
@@ -388,17 +425,74 @@ std::atomic<bool>       g_poll_stop{false};
 
 // parse_stats / parse_history 的定义在文件后部，这里先声明，供轮询线程使用。
 void parse_stats(const std::string& body, Snapshot& snap);
-void parse_history(const std::string& body, HistTotal& total,
-                   std::vector<HistDay>& daily, std::vector<HistGroup>& provs,
-                   std::vector<HistGroup>& models);
+bool parse_history(const std::string& body, HistData& out);
+bool parse_records(const std::string& body, HistRecPage& out);
+
+double SteadyNow() {
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::string UrlEncode(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0xF]);
+        }
+    }
+    return out;
+}
 
 // 轮询开关：暂停时保留上一帧数据，force 用于 F5 立刻重取。
 std::atomic<bool>       g_pause{false};
 std::atomic<bool>       g_force_refresh{false};
 std::atomic<int>        g_port{8787};          // 界面上可改，改完立即重连
-std::atomic<int>        g_hist_days{7};        // 历史页查询窗口（7/30/90/365）
+std::atomic<int>        g_range_days{30};      // 统计/历史共用时间窗：0=全部 1=24h N=最近N天
 std::mutex              g_token_mu;
 std::string             g_token;
+
+/// 明细查询（UI 线程发起，轮询线程代跑 curl，避免界面卡顿）。
+struct RecordQuery {
+    long long   from_ts = 0, to_ts = 0;
+    std::string provider, model;
+    int         ok_filter = -1;   // -1 全部 0 仅失败 1 仅成功
+    int         limit = 100, offset = 0;
+    bool        append = false;
+    long long   seq = 0;
+};
+struct RecordState {
+    bool        loading = false;
+    bool        ok = false;
+    bool        available = true;
+    long long   done_seq = 0;
+    HistRecPage page;
+};
+std::mutex        g_rec_mu;
+RecordQuery       g_rec_req;
+RecordState       g_rec_state;
+std::atomic<bool> g_rec_pending{false};
+
+void RequestRecords(long long from_ts, long long to_ts, const std::string& provider,
+                    const std::string& model, int ok_filter, int offset, bool append) {
+    std::lock_guard<std::mutex> lk(g_rec_mu);
+    g_rec_req.from_ts  = from_ts;
+    g_rec_req.to_ts    = to_ts;
+    g_rec_req.provider = provider;
+    g_rec_req.model    = model;
+    g_rec_req.ok_filter = ok_filter;
+    g_rec_req.limit    = 100;
+    g_rec_req.offset   = offset;
+    g_rec_req.append   = append;
+    g_rec_req.seq++;
+    g_rec_state.loading = true;
+    g_rec_pending.store(true);
+}
 
 /// 在线测试：一次流式请求的进度与结果。
 struct TestRun {
@@ -454,7 +548,62 @@ void PollThread() {
     std::string base;
     std::string token;
 
+    HistData hist_cache;
+    bool     hist_ok       = false;
+    int      last_range    = -1;
+    long long last_rev     = -1;
+    double   last_hist_at  = -1e18;
+    double   last_cat_at   = -1e18;
+    bool     was_connected = false;
+    std::vector<std::string> catalog;
+
     while (!g_poll_stop.load()) {
+        // 明细请求：按需代跑，不阻塞界面线程。
+        if (g_rec_pending.exchange(false)) {
+            RecordQuery rq;
+            {
+                std::lock_guard<std::mutex> lk(g_rec_mu);
+                rq = g_rec_req;
+            }
+            std::string tok;
+            { std::lock_guard<std::mutex> lk(g_token_mu); tok = g_token; }
+            const std::string rbase = "http://127.0.0.1:" + std::to_string(g_port.load());
+            std::string url = rbase + "/api/history/records?format=tsv&limit=" +
+                              std::to_string(rq.limit) + "&offset=" + std::to_string(rq.offset);
+            if (rq.from_ts > 0) url += "&from=" + std::to_string(rq.from_ts);
+            if (rq.to_ts > 0)   url += "&to=" + std::to_string(rq.to_ts);
+            if (!rq.provider.empty()) url += "&provider=" + UrlEncode(rq.provider);
+            if (!rq.model.empty())    url += "&model=" + UrlEncode(rq.model);
+            if (rq.ok_filter == 0)      url += "&ok=0";
+            else if (rq.ok_filter == 1) url += "&ok=1";
+
+            long        code = 0;
+            std::string body;
+            const bool fetched = Fetch(curl, url, tok, code, body);
+            HistRecPage page;
+            const bool parsed = fetched && code == 200 && parse_records(body, page);
+
+            std::lock_guard<std::mutex> lk(g_rec_mu);
+            if (g_rec_req.seq == rq.seq) {
+                g_rec_state.loading = false;
+                if (parsed) {
+                    g_rec_state.ok        = true;
+                    g_rec_state.available = true;
+                    if (rq.append) {
+                        g_rec_state.page.total = page.total;
+                        for (auto& r : page.rows) g_rec_state.page.rows.push_back(std::move(r));
+                    } else {
+                        g_rec_state.page = std::move(page);
+                    }
+                } else {
+                    g_rec_state.ok        = false;
+                    g_rec_state.available = (code != 503);
+                    if (!rq.append) g_rec_state.page = HistRecPage();
+                }
+                g_rec_state.done_seq = rq.seq;
+            }
+        }
+
         const bool force = g_force_refresh.exchange(false);
         if (!g_pause.load() || force) {
             // 端口和 token 界面上随时能改，这里每轮取一次最新的。
@@ -475,38 +624,68 @@ void PollThread() {
                 snap.error_kind = 2;
             }
 
-            // 可用模型目录：/v1/models 是 JSON，扫一遍 "id" 字段即可。
+            const double now = SteadyNow();
             if (snap.connected) {
-                long        mcode = 0;
-                std::string mbody;
-                if (Fetch(curl, base + "/v1/models", token, mcode, mbody) && mcode == 200) {
-                    snap.catalog.clear();
-                    size_t pos = 0;
-                    while ((pos = mbody.find("\"id\"", pos)) != std::string::npos) {
-                        const size_t colon = mbody.find(':', pos);
-                        if (colon == std::string::npos) break;
-                        const size_t q1 = mbody.find('"', colon);
-                        if (q1 == std::string::npos) break;
-                        const size_t q2 = mbody.find('"', q1 + 1);
-                        if (q2 == std::string::npos) break;
-                        snap.catalog.push_back(mbody.substr(q1 + 1, q2 - q1 - 1));
-                        pos = q2;
+                // 可用模型目录：变化很少，30 秒或重连/强制刷新时再拉。
+                if (!was_connected || force || now - last_cat_at >= 30.0) {
+                    long        mcode = 0;
+                    std::string mbody;
+                    if (Fetch(curl, base + "/v1/models", token, mcode, mbody) && mcode == 200) {
+                        std::vector<std::string> next;
+                        size_t pos = 0;
+                        while ((pos = mbody.find("\"id\"", pos)) != std::string::npos) {
+                            const size_t colon = mbody.find(':', pos);
+                            if (colon == std::string::npos) break;
+                            const size_t q1 = mbody.find('"', colon);
+                            if (q1 == std::string::npos) break;
+                            const size_t q2 = mbody.find('"', q1 + 1);
+                            if (q2 == std::string::npos) break;
+                            next.push_back(mbody.substr(q1 + 1, q2 - q1 - 1));
+                            pos = q2;
+                        }
+                        catalog = std::move(next);
+                        last_cat_at = now;
                     }
                 }
-            }
+                snap.catalog = catalog;
 
-            // 历史接口要状态库开着才有数据；没有也不影响实时面板。
-            long        hcode = 0;
-            std::string hbody;
-            const int   days  = g_hist_days.load();
-            if (snap.connected &&
-                Fetch(curl, base + "/api/history?days=" + std::to_string(days) + "&format=tsv",
-                      token, hcode, hbody) &&
-                hcode == 200) {
-                parse_history(hbody, snap.hist_total, snap.hist_daily, snap.hist_provs,
-                              snap.hist_models);
-                snap.hist_ok = true;
+                // 历史：范围切换、重连或落库版本变化时刷新；高频变化时节流 ≥2 秒。
+                const int       range = g_range_days.load();
+                const long long rev   = snap.meta.history_rev;
+                const bool need_hist =
+                    !was_connected || force || range != last_range ||
+                    (rev != last_rev && now - last_hist_at >= 2.0);
+                if (need_hist) {
+                    long        hcode = 0;
+                    std::string hbody;
+                    const std::string label =
+                        range <= 0 ? "all" : (range == 1 ? "24h" : std::to_string(range) + "d");
+                    if (Fetch(curl, base + "/api/history?range=" + label + "&format=tsv",
+                              token, hcode, hbody) && hcode == 200) {
+                        HistData parsed;
+                        if (parse_history(hbody, parsed)) {
+                            hist_cache = std::move(parsed);
+                            hist_ok    = true;
+                            last_rev   = rev;
+                        } else {
+                            hist_ok = false;
+                        }
+                        last_range   = range;
+                        last_hist_at = now;
+                    } else {
+                        hist_ok      = false;
+                        last_range   = range;
+                        last_hist_at = now;
+                        if (hcode == 503) last_rev = rev;
+                    }
+                }
+            } else {
+                last_cat_at = -1e18;
+                hist_ok     = false;
             }
+            snap.hist    = hist_cache;
+            snap.hist_ok = snap.connected && hist_ok;
+            was_connected = snap.connected;
 
             {
                 std::lock_guard<std::mutex> lock(g_snap_mu);
@@ -514,7 +693,7 @@ void PollThread() {
             }
         }
 
-        for (int i = 0; i < 14 && !g_poll_stop.load(); ++i)
+        for (int i = 0; i < 20 && !g_poll_stop.load(); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
@@ -768,6 +947,7 @@ void parse_stats(const std::string& body, Snapshot& snap) {
             if      (f[0] == "version")   snap.meta.version   = f[1];
             else if (f[0] == "uptime_s")  snap.meta.uptime_s  = ToLong(f[1]);
             else if (f[0] == "port")      snap.meta.port      = ToLong(f[1]);
+            else if (f[0] == "history_rev") snap.meta.history_rev = std::atoll(f[1].c_str());
             else if (f[0] == "requests")  snap.meta.requests  = ToLong(f[1]);
             else if (f[0] == "ok")        snap.meta.ok        = ToLong(f[1]);
             else if (f[0] == "fail")      snap.meta.fail      = ToLong(f[1]);
@@ -822,71 +1002,161 @@ void parse_stats(const std::string& body, Snapshot& snap) {
     }
 }
 
-void parse_history(const std::string& body, HistTotal& total,
-                   std::vector<HistDay>& daily, std::vector<HistGroup>& provs,
-                   std::vector<HistGroup>& models) {
+bool parse_history(const std::string& body, HistData& out) {
     std::istringstream in(body);
     std::string line;
-    int section = 0;
+    int  section = -1;   // 0 meta 1 total 2 hourly 3 daily 4 providers 5 models 6 latency
+    bool saw = false;
+
+    auto parse_group = [](const std::vector<std::string>& f, HistGroup& g) {
+        g.name              = f[0];
+        g.requests          = std::atoll(f[1].c_str());
+        g.ok                = std::atoll(f[2].c_str());
+        g.fail              = std::atoll(f[3].c_str());
+        g.prompt_tokens     = std::atoll(f[4].c_str());
+        g.completion_tokens = std::atoll(f[5].c_str());
+        g.tokens            = std::atoll(f[6].c_str());
+        g.avg_ttfb          = std::atof(f[7].c_str());
+        g.p50_ttfb          = std::atof(f[8].c_str());
+        g.p95_ttfb          = std::atof(f[9].c_str());
+    };
 
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         if (line[0] == '#') {
-            if (line == "#total") section = 1;
-            else if (line == "#daily") section = 2;
-            else if (line == "#providers") section = 3;
-            else if (line == "#models") section = 4;
-            else section = 0;
+            if      (line == "#meta")      { section = 0; saw = true; }
+            else if (line == "#total")     section = 1;
+            else if (line == "#hourly")    section = 2;
+            else if (line == "#daily")     section = 3;
+            else if (line == "#providers") section = 4;
+            else if (line == "#models")    section = 5;
+            else if (line == "#latency")   section = 6;
+            else section = -1;
             continue;
         }
 
         auto f = SplitTabs(line);
 
-        if (section == 1 && f.size() >= 2) {
-            if      (f[0] == "days")     total.days     = ToLong(f[1]);
-            else if (f[0] == "requests") total.requests = ToLong(f[1]);
-            else if (f[0] == "ok")       total.ok       = ToLong(f[1]);
-            else if (f[0] == "fail")     total.fail     = ToLong(f[1]);
-            else if (f[0] == "tokens")   total.tokens   = ToLong(f[1]);
+        if (section == 0 && f.size() >= 2) {
+            auto& t = out.total;
+            if      (f[0] == "range")   t.range   = f[1];
+            else if (f[0] == "days")    t.days    = (int)ToLong(f[1]);
+            else if (f[0] == "rev")     t.rev     = std::atoll(f[1].c_str());
+            else if (f[0] == "from_ts") t.from_ts = std::atoll(f[1].c_str());
+            else if (f[0] == "to_ts")   t.to_ts   = std::atoll(f[1].c_str());
             continue;
         }
 
-        if (section == 2 && f.size() >= 5) {
-            if (f[0] == "date") continue;
+        if (section == 1 && f.size() >= 2) {
+            auto& t = out.total;
+            if      (f[0] == "requests")          t.requests          = std::atoll(f[1].c_str());
+            else if (f[0] == "ok")                t.ok                = std::atoll(f[1].c_str());
+            else if (f[0] == "fail")              t.fail              = std::atoll(f[1].c_str());
+            else if (f[0] == "prompt_tokens")     t.prompt_tokens     = std::atoll(f[1].c_str());
+            else if (f[0] == "completion_tokens") t.completion_tokens = std::atoll(f[1].c_str());
+            else if (f[0] == "tokens")            t.tokens            = std::atoll(f[1].c_str());
+            else if (f[0] == "avg_ttfb_ms")       t.avg_ttfb          = std::atof(f[1].c_str());
+            else if (f[0] == "p50_ttfb_ms")       t.p50_ttfb          = std::atof(f[1].c_str());
+            else if (f[0] == "p95_ttfb_ms")       t.p95_ttfb          = std::atof(f[1].c_str());
+            else if (f[0] == "active_providers")  t.active_providers  = (int)ToLong(f[1]);
+            else if (f[0] == "active_models")     t.active_models     = (int)ToLong(f[1]);
+            continue;
+        }
+
+        if (section == 2 && f.size() >= 8 && f[0] != "hour_ts") {
+            HistHour h;
+            h.hour_ts           = std::atoll(f[0].c_str());
+            h.requests          = std::atoll(f[1].c_str());
+            h.ok                = std::atoll(f[2].c_str());
+            h.fail              = std::atoll(f[3].c_str());
+            h.prompt_tokens     = std::atoll(f[4].c_str());
+            h.completion_tokens = std::atoll(f[5].c_str());
+            h.tokens            = std::atoll(f[6].c_str());
+            h.avg_ttfb          = std::atof(f[7].c_str());
+            out.hours.push_back(std::move(h));
+            continue;
+        }
+
+        if (section == 3 && f.size() >= 8 && f[0] != "date") {
             HistDay d;
-            d.date     = f[0];
-            d.requests = ToLong(f[1]);
-            d.ok       = ToLong(f[2]);
-            d.fail     = ToLong(f[3]);
-            d.tokens   = ToLong(f[4]);
-            daily.push_back(std::move(d));
+            d.date              = f[0];
+            d.requests          = std::atoll(f[1].c_str());
+            d.ok                = std::atoll(f[2].c_str());
+            d.fail              = std::atoll(f[3].c_str());
+            d.prompt_tokens     = std::atoll(f[4].c_str());
+            d.completion_tokens = std::atoll(f[5].c_str());
+            d.tokens            = std::atoll(f[6].c_str());
+            d.avg_ttfb          = std::atof(f[7].c_str());
+            out.daily.push_back(std::move(d));
+            continue;
         }
 
-        if (section == 3 && f.size() >= 6) {
-            if (f[0] == "provider") continue;
+        if (section == 4 && f.size() >= 10 && f[0] != "provider") {
             HistGroup g;
-            g.name     = f[0];
-            g.requests = ToLong(f[1]);
-            g.ok       = ToLong(f[2]);
-            g.fail     = ToLong(f[3]);
-            g.tokens   = ToLong(f[4]);
-            g.avg_ttfb = ToLong(f[5]);
-            provs.push_back(std::move(g));
+            parse_group(f, g);
+            out.provs.push_back(std::move(g));
+            continue;
         }
 
-        if (section == 4 && f.size() >= 6) {
-            if (f[0] == "model") continue;
+        if (section == 5 && f.size() >= 10 && f[0] != "model") {
             HistGroup g;
-            g.name     = f[0];
-            g.requests = ToLong(f[1]);
-            g.ok       = ToLong(f[2]);
-            g.fail     = ToLong(f[3]);
-            g.tokens   = ToLong(f[4]);
-            g.avg_ttfb = ToLong(f[5]);
-            models.push_back(std::move(g));
+            parse_group(f, g);
+            out.models.push_back(std::move(g));
+            continue;
+        }
+
+        if (section == 6 && f.size() >= 3 && f[0] != "lo_ms") {
+            HistLat l;
+            l.lo_ms = std::atoll(f[0].c_str());
+            l.hi_ms = std::atoll(f[1].c_str());
+            l.count = std::atoll(f[2].c_str());
+            out.latency.push_back(l);
         }
     }
+    return saw;
+}
+
+bool parse_records(const std::string& body, HistRecPage& out) {
+    std::istringstream in(body);
+    std::string line;
+    int  section = -1;
+    bool saw = false;
+
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            if      (line == "#meta")    { section = 0; saw = true; }
+            else if (line == "#records") { section = 1; saw = true; }
+            else section = -1;
+            continue;
+        }
+
+        auto f = SplitTabs(line);
+
+        if (section == 0 && f.size() >= 2) {
+            if      (f[0] == "total")  out.total  = std::atoll(f[1].c_str());
+            else if (f[0] == "limit")  out.limit  = (int)ToLong(f[1]);
+            else if (f[0] == "offset") out.offset = (int)ToLong(f[1]);
+            continue;
+        }
+
+        if (section == 1 && f.size() >= 9 && f[0] != "ts") {
+            HistRec r;
+            r.ts                = std::atoll(f[0].c_str());
+            r.provider          = f[1];
+            r.model             = f[2];
+            r.status            = (int)ToLong(f[3]);
+            r.ok                = ToLong(f[4]) != 0;
+            r.ttfb_ms           = (int)ToLong(f[5]);
+            r.prompt_tokens     = std::atoll(f[6].c_str());
+            r.completion_tokens = std::atoll(f[7].c_str());
+            r.source            = f[8];
+            out.rows.push_back(std::move(r));
+        }
+    }
+    return saw;
 }
 
 // ---------------------------------------------------------------------------
@@ -965,6 +1235,115 @@ void ToggleFullscreen() {
     SDL_SetWindowFullscreen(g_window, !full);
 }
 
+/// 时间戳转 MM-DD HH:MM:SS。
+std::string DateTimeText(long long epoch) {
+    if (epoch <= 0) return "-";
+    time_t tt = static_cast<time_t>(epoch);
+    struct tm lt {};
+#ifdef _WIN32
+    localtime_s(&lt, &tt);
+#else
+    localtime_r(&tt, &lt);
+#endif
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%02d-%02d %02d:%02d:%02d", lt.tm_mon + 1, lt.tm_mday,
+             lt.tm_hour, lt.tm_min, lt.tm_sec);
+    return buf;
+}
+
+/// 小时桶标签：MM-DD HH:00。
+std::string HourBucketText(long long epoch) {
+    if (epoch <= 0) return "-";
+    time_t tt = static_cast<time_t>(epoch);
+    struct tm lt {};
+#ifdef _WIN32
+    localtime_s(&lt, &tt);
+#else
+    localtime_r(&tt, &lt);
+#endif
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%02d-%02d %02d:00", lt.tm_mon + 1, lt.tm_mday, lt.tm_hour);
+    return buf;
+}
+
+/// 趋势图用的小时标签：HH:00。
+std::string HourClock(long long epoch) {
+    if (epoch <= 0) return "-";
+    time_t tt = static_cast<time_t>(epoch);
+    struct tm lt {};
+#ifdef _WIN32
+    localtime_s(&lt, &tt);
+#else
+    localtime_r(&tt, &lt);
+#endif
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%02d:00", lt.tm_hour);
+    return buf;
+}
+
+/// "YYYY-MM-DD" → 本地自然日 [from, to)。
+bool DayBounds(const std::string& date, long long& from_ts, long long& to_ts) {
+    int y = 0, m = 0, d = 0;
+    if (std::sscanf(date.c_str(), "%d-%d-%d", &y, &m, &d) != 3) return false;
+    struct tm t {};
+    t.tm_year = y - 1900;
+    t.tm_mon  = m - 1;
+    t.tm_mday = d;
+    t.tm_isdst = -1;
+    const time_t start = mktime(&t);
+    if (start == static_cast<time_t>(-1)) return false;
+    t.tm_mday += 1;
+    t.tm_isdst = -1;
+    const time_t end = mktime(&t);
+    if (end == static_cast<time_t>(-1)) return false;
+    from_ts = static_cast<long long>(start);
+    to_ts   = static_cast<long long>(end);
+    return true;
+}
+
+std::string RangeLabel(int days) {
+    if (days <= 0) return "all";
+    if (days == 1) return "24h";
+    return std::to_string(days) + "d";
+}
+
+std::string RangeText(int days) {
+    if (days <= 0) return L("全部", "All");
+    if (days == 1) return L("24 小时", "24h");
+    return std::to_string(days) + L(" 天", "d");
+}
+
+/// 胶囊切换按钮：选中态用 Header 底色。
+bool TogglePill(const char* label, bool sel) {
+    if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
+    const bool clicked = ImGui::SmallButton(label);
+    if (sel) ImGui::PopStyleColor();
+    return clicked;
+}
+
+void SwitchRange(int days) {
+    if (g_range_days.load() == days) return;
+    g_range_days.store(days);
+    g_force_refresh.store(true);
+}
+
+/// 统计/历史页时间范围切换。include365=true 时多给一个 365 天。
+void DrawRangePills(bool include365) {
+    bool first = true;
+    auto pill = [&](int days, const char* zh, const char* en) {
+        if (!first) ImGui::SameLine();
+        first = false;
+        if (TogglePill(L(zh, en), g_range_days.load() == days) && g_range_days.load() != days)
+            SwitchRange(days);
+    };
+    pill(1, "24 小时", "24h");
+    pill(7, "7 天", "7d");
+    pill(30, "30 天", "30d");
+    pill(90, "90 天", "90d");
+    if (include365) pill(365, "365 天", "365d");
+    pill(0, "全部", "All");
+}
+
 enum class Page { Overview, Providers, Models, History, Test };
 
 Page        g_page          = Page::Overview;
@@ -975,6 +1354,31 @@ ImFont*     g_font_small    = nullptr;   // 12.5
 ImFont*     g_font_body     = nullptr;   // 15
 ImFont*     g_font_sec      = nullptr;   // 19
 ImFont*     g_font_title    = nullptr;   // 24
+
+int  g_trend_metric        = 0;     // 0=请求 1=Token
+int  g_model_metric        = 0;     // 模型排行排序指标
+bool g_recent_errors_only  = false; // 统计页最近请求过滤
+
+/// 记录明细弹窗的过滤条件与打开请求。
+struct DetailFilter {
+    long long   from_ts = 0, to_ts = 0;
+    std::string provider, model;
+    int         ok_filter = -1;
+    std::string title;
+};
+DetailFilter g_detail;
+bool g_records_open = false;   // 上升沿触发 OpenPopup（与轮询线程无关）
+
+void OpenRecords(const DetailFilter& f) {
+    g_detail = f;
+    g_detail.ok_filter = -1;
+    {
+        std::lock_guard<std::mutex> lk(g_rec_mu);
+        g_rec_state = RecordState();
+    }
+    RequestRecords(f.from_ts, f.to_ts, f.provider, f.model, -1, 0, false);
+    g_records_open = true;
+}
 
 double NowSeconds() {
     return std::chrono::duration<double>(
@@ -1097,28 +1501,6 @@ void SectionTitle(const char* text, const char* hint = nullptr) {
     }
 }
 
-/// 迷你柱状图（延迟趋势）。
-void SparkBars(const std::vector<float>& vals, ImVec4 col, ImVec2 size) {
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    if (vals.empty()) {
-        ImGui::Dummy(size);
-        return;
-    }
-    float vmax = 1.0f;
-    for (float v : vals) vmax = std::max(vmax, v);
-    const float n = static_cast<float>(vals.size());
-    const float slot = size.x / n;
-    const float bw = std::max(S(1.5f), slot - S(2.0f));
-    for (size_t i = 0; i < vals.size(); ++i) {
-        const float h = std::max(S(2.0f), (vals[i] / vmax) * (size.y - S(2.0f)));
-        const float x = p.x + slot * static_cast<float>(i);
-        const ImVec4 c = (i + 1 == vals.size()) ? col : ImVec4(col.x, col.y, col.z, 0.42f);
-        dl->AddRectFilled(ImVec2(x, p.y + size.y - h), ImVec2(x + bw, p.y + size.y), U32(c), S(2.0f));
-    }
-    ImGui::Dummy(size);
-}
-
 /// 复制一段诊断信息，方便贴给开发者。
 void CopyDiagnostics(const Snapshot& snap) {
     std::string s;
@@ -1149,8 +1531,23 @@ void CopyDiagnostics(const Snapshot& snap) {
     Toast(L("诊断信息已复制到剪贴板", "Diagnostics copied to clipboard"));
 }
 
-/// 把历史数据导出成 CSV。
+std::string CsvField(const std::string& s) {
+    if (s.find_first_of(",\"\n\r") == std::string::npos) return s;
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\"\"";
+        else out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+/// 把当前时间范围的历史数据导出成 CSV。
 void ExportCsv(const Snapshot& snap) {
+    if (!snap.hist_ok) {
+        Toast(L("暂无历史可导出", "No history to export"));
+        return;
+    }
     const char* ad = std::getenv("APPDATA");
     std::string dir = ad ? std::string(ad) + "\\SimpleLLMAPI" : ".";
     std::error_code ec;
@@ -1161,17 +1558,38 @@ void ExportCsv(const Snapshot& snap) {
         Toast(L("导出失败：无法写入文件", "Export failed: cannot write file"));
         return;
     }
-    out << "date,requests,ok,fail,tokens\n";
-    for (const auto& d : snap.hist_daily)
-        out << d.date << "," << d.requests << "," << d.ok << "," << d.fail << "," << d.tokens << "\n";
-    out << "\nprovider,requests,ok,fail,tokens,avg_ttfb_ms\n";
-    for (const auto& g : snap.hist_provs)
-        out << g.name << "," << g.requests << "," << g.ok << "," << g.fail << "," << g.tokens
-            << "," << g.avg_ttfb << "\n";
-    out << "\nmodel,requests,ok,fail,tokens,avg_ttfb_ms\n";
-    for (const auto& g : snap.hist_models)
-        out << g.name << "," << g.requests << "," << g.ok << "," << g.fail << "," << g.tokens
-            << "," << g.avg_ttfb << "\n";
+    const auto& h = snap.hist;
+    const auto& t = h.total;
+    out << "# range=" << t.range << " days=" << t.days << "\n";
+    out << "# requests=" << t.requests << " ok=" << t.ok << " fail=" << t.fail
+        << " prompt_tokens=" << t.prompt_tokens << " completion_tokens=" << t.completion_tokens
+        << " tokens=" << t.tokens << " avg_ttfb_ms=" << t.avg_ttfb
+        << " p50_ttfb_ms=" << t.p50_ttfb << " p95_ttfb_ms=" << t.p95_ttfb << "\n";
+    if (t.days == 1) {
+        out << "hour,requests,ok,fail,prompt_tokens,completion_tokens,tokens,avg_ttfb_ms\n";
+        for (const auto& r : h.hours)
+            out << HourBucketText(r.hour_ts) << "," << r.requests << "," << r.ok << "," << r.fail
+                << "," << r.prompt_tokens << "," << r.completion_tokens << "," << r.tokens
+                << "," << r.avg_ttfb << "\n";
+    } else {
+        out << "date,requests,ok,fail,prompt_tokens,completion_tokens,tokens,avg_ttfb_ms\n";
+        for (const auto& d : h.daily)
+            out << d.date << "," << d.requests << "," << d.ok << "," << d.fail
+                << "," << d.prompt_tokens << "," << d.completion_tokens << "," << d.tokens
+                << "," << d.avg_ttfb << "\n";
+    }
+    out << "\nprovider,requests,ok,fail,prompt_tokens,completion_tokens,tokens,"
+           "avg_ttfb_ms,p50_ttfb_ms,p95_ttfb_ms\n";
+    for (const auto& g : h.provs)
+        out << CsvField(g.name) << "," << g.requests << "," << g.ok << "," << g.fail << ","
+            << g.prompt_tokens << "," << g.completion_tokens << "," << g.tokens << ","
+            << g.avg_ttfb << "," << g.p50_ttfb << "," << g.p95_ttfb << "\n";
+    out << "\nmodel,requests,ok,fail,prompt_tokens,completion_tokens,tokens,"
+           "avg_ttfb_ms,p50_ttfb_ms,p95_ttfb_ms\n";
+    for (const auto& g : h.models)
+        out << CsvField(g.name) << "," << g.requests << "," << g.ok << "," << g.fail << ","
+            << g.prompt_tokens << "," << g.completion_tokens << "," << g.tokens << ","
+            << g.avg_ttfb << "," << g.p50_ttfb << "," << g.p95_ttfb << "\n";
     out.close();
     ImGui::SetClipboardText(path.c_str());
     Toast(L("已导出：", "Exported to: ") + path);
@@ -1232,7 +1650,7 @@ void DrawSidebar(const Snapshot& snap) {
     ImGui::TextColored(Muted(), "%s", L("导航", "NAVIGATION"));
     ImGui::PopFont();
     ImGui::Spacing();
-    if (NavItem(L("概览", "Overview"), g_page == Page::Overview))  g_page = Page::Overview;
+    if (NavItem(L("统计", "Stats"), g_page == Page::Overview))  g_page = Page::Overview;
     if (NavItem(L("服务商", "Providers"), g_page == Page::Providers)) g_page = Page::Providers;
     if (NavItem(L("模型", "Models"), g_page == Page::Models))      g_page = Page::Models;
     if (NavItem(L("历史", "History"), g_page == Page::History))    g_page = Page::History;
@@ -1302,122 +1720,631 @@ void DrawSidebar(const Snapshot& snap) {
 #endif
 }
 
-/// 概览页。
-void PageOverview(const Snapshot& snap) {
-    PageHeader(L("概览", "Overview"), L("网关运行状态总览", "Gateway status at a glance"));
-    const long long req = snap.meta.requests;
-    const long long ok  = snap.meta.ok;
-    const double rate = req > 0 ? static_cast<double>(ok) / static_cast<double>(req) * 100.0 : 0.0;
+// ---------------------------------------------------------------------------
+// 统计页图表（ImDrawList 直接绘制，无额外依赖）
+// ---------------------------------------------------------------------------
+struct TrendPoint {
+    std::string label, short_label;
+    long long   requests = 0, ok = 0, fail = 0;
+    long long   prompt_tokens = 0, completion_tokens = 0, tokens = 0;
+    double      avg_ttfb = 0.0;
+};
 
-    int cooling = 0, disabled = 0, broken = 0, models = 0;
-    for (const auto& p : snap.provs) {
-        if (p.cooldown > 0) ++cooling;
-        if (p.disabled > 0) ++disabled;
-        if (p.fail > 0 && p.ok == 0) ++broken;
-        models += p.models;
+std::string ShortDate(const std::string& date) {
+    return date.size() >= 10 ? date.substr(5) : date;
+}
+
+/// 24h 范围按 24 个小时桶补齐；其它范围直接用按天数据。
+std::vector<TrendPoint> BuildTrendPoints(const Snapshot& snap) {
+    std::vector<TrendPoint> pts;
+    const HistTotal& t = snap.hist.total;
+    if (t.days == 1) {
+        long long start = t.from_ts;
+        if (start <= 0) {
+            const long long now = static_cast<long long>(std::time(nullptr));
+            start = now - 23 * 3600;
+            struct tm lt {};
+            time_t tt = static_cast<time_t>(now);
+#ifdef _WIN32
+            localtime_s(&lt, &tt);
+#else
+            localtime_r(&tt, &lt);
+#endif
+            start = now - lt.tm_min * 60 - lt.tm_sec - 23 * 3600;
+        }
+        std::unordered_map<long long, const HistHour*> by_ts;
+        for (const auto& h : snap.hist.hours) by_ts[h.hour_ts] = &h;
+        for (int i = 0; i < 24; ++i) {
+            const long long ts = start + static_cast<long long>(i) * 3600;
+            TrendPoint p;
+            p.label = HourClock(ts);
+            p.short_label = p.label;
+            auto it = by_ts.find(ts);
+            if (it != by_ts.end()) {
+                const HistHour& h = *it->second;
+                p.requests = h.requests;
+                p.ok = h.ok;
+                p.fail = h.fail;
+                p.prompt_tokens = h.prompt_tokens;
+                p.completion_tokens = h.completion_tokens;
+                p.tokens = h.tokens;
+                p.avg_ttfb = h.avg_ttfb;
+            }
+            pts.push_back(std::move(p));
+        }
+    } else {
+        for (const auto& d : snap.hist.daily) {
+            TrendPoint p;
+            p.label = d.date;
+            p.short_label = ShortDate(d.date);
+            p.requests = d.requests;
+            p.ok = d.ok;
+            p.fail = d.fail;
+            p.prompt_tokens = d.prompt_tokens;
+            p.completion_tokens = d.completion_tokens;
+            p.tokens = d.tokens;
+            p.avg_ttfb = d.avg_ttfb;
+            pts.push_back(std::move(p));
+        }
     }
-    // 最近一分钟的请求数（recent 里带时间戳）
+    return pts;
+}
+
+void DrawTrendChart(const std::vector<TrendPoint>& pts, int metric, ImVec2 size) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 org = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##trend", size);
+    const bool hovered = ImGui::IsItemHovered();
+    const ImVec2 mp = ImGui::GetMousePos();
+
+    const float pad_l = S(6.0f), pad_r = S(6.0f);
+    const float pad_t = S(22.0f), pad_b = S(20.0f);
+    const float x0 = org.x + pad_l, x1 = org.x + size.x - pad_r;
+    const float y0 = org.y + pad_t, y1 = org.y + size.y - pad_b;
+    const float w = x1 - x0, h = y1 - y0;
+
+    double vmax_d = 0.0;
+    for (const auto& p : pts) {
+        const double v = metric == 0 ? (double)p.requests : (double)p.tokens;
+        if (v > vmax_d) vmax_d = v;
+    }
+    const ImU32 sep = ImGui::GetColorU32(ImGuiCol_Separator);
+    const ImU32 muted = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const float fs = g_font_small ? g_font_small->FontSize : ImGui::GetFontSize();
+    ImFont* fnt = g_font_small ? g_font_small : ImGui::GetFont();
+
+    dl->AddLine(ImVec2(x0, y1), ImVec2(x1, y1), sep, 1.0f);
+    dl->AddLine(ImVec2(x0, y0), ImVec2(x1, y0), sep, 1.0f);
+    dl->AddLine(ImVec2(x0, y0 + h * 0.5f), ImVec2(x1, y0 + h * 0.5f), sep, 1.0f);
+
+    if (pts.empty() || vmax_d <= 0.0) {
+        const char* msg = L("暂无数据", "No data");
+        const ImVec2 msz = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, msg);
+        dl->AddText(fnt, fs, ImVec2(org.x + (size.x - msz.x) * 0.5f,
+                                    org.y + (size.y - msz.y) * 0.5f), muted, msg);
+        return;
+    }
+
+    const float vmax = static_cast<float>(vmax_d);
+    const std::string ymax = Compact(static_cast<long long>(std::ceil(vmax_d)));
+    dl->AddText(fnt, fs, ImVec2(x0, org.y + S(1.0f)), muted, ymax.c_str());
+
+    const int n = static_cast<int>(pts.size());
+    const float slot = w / static_cast<float>(n);
+
+    int hover_i = -1;
+    if (hovered && w > 0.0f && mp.x >= x0 && mp.x <= x1 &&
+        mp.y >= y0 - S(4.0f) && mp.y <= y1 + S(4.0f)) {
+        hover_i = static_cast<int>((mp.x - x0) / slot);
+        if (hover_i < 0) hover_i = 0;
+        if (hover_i >= n) hover_i = n - 1;
+    }
+    if (hover_i >= 0)
+        dl->AddRectFilled(ImVec2(x0 + slot * hover_i, y0),
+                          ImVec2(x0 + slot * (hover_i + 1), y1),
+                          U32(ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.09f)));
+
+    const ImVec4 col_a = kAccent;
+    const ImVec4 col_b = metric == 0 ? kBad : kGood;
+    const float bw = std::max(S(1.0f), std::min(S(22.0f), slot * 0.66f));
+    for (int i = 0; i < n; ++i) {
+        const TrendPoint& p = pts[i];
+        const double va = metric == 0 ? (double)p.ok : (double)p.prompt_tokens;
+        const double vb = metric == 0 ? (double)p.fail : (double)p.completion_tokens;
+        const float x = x0 + slot * static_cast<float>(i) + (slot - bw) * 0.5f;
+        float y = y1;
+        if (va > 0.0) {
+            const float hh = std::max(S(1.0f), static_cast<float>(va / vmax) * h);
+            const float top = std::max(y0, y - hh);
+            dl->AddRectFilled(ImVec2(x, top), ImVec2(x + bw, y), U32(col_a), S(1.5f));
+            y = top;
+        }
+        if (vb > 0.0) {
+            const float hh = std::max(S(1.0f), static_cast<float>(vb / vmax) * h);
+            const float top = std::max(y0, y - hh);
+            dl->AddRectFilled(ImVec2(x, top), ImVec2(x + bw, y), U32(col_b), S(1.5f));
+        }
+    }
+
+    auto draw_x_label = [&](int idx, int align) {
+        if (idx < 0 || idx >= n) return;
+        const char* txt = pts[idx].short_label.c_str();
+        const ImVec2 tsz = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, txt);
+        float tx = x0 + slot * (static_cast<float>(idx) + 0.5f) - tsz.x * 0.5f;
+        if (align == 0) tx = x0;
+        else if (align == 2) tx = x1 - tsz.x;
+        dl->AddText(fnt, fs, ImVec2(tx, y1 + S(3.0f)), muted, txt);
+    };
+    if (n == 1) {
+        draw_x_label(0, 1);
+    } else {
+        draw_x_label(0, 0);
+        if (n >= 3) draw_x_label(n / 2, 1);
+        draw_x_label(n - 1, 2);
+    }
+
+    if (hover_i >= 0) {
+        const TrendPoint& p = pts[hover_i];
+        const double rate = p.requests > 0 ? 100.0 * (double)p.ok / (double)p.requests : 0.0;
+        char tip[512];
+        snprintf(tip, sizeof(tip),
+                 "%s\n%s %s (%s %s / %s %s)\n%s %s (%s %s / %s %s)\n%s %.1f%%\n%s %.0f ms",
+                 p.label.c_str(),
+                 L("请求", "Requests"), Human(p.requests).c_str(),
+                 L("成功", "ok"), Human(p.ok).c_str(), L("失败", "fail"), Human(p.fail).c_str(),
+                 L("Token", "Tokens"), Human(p.tokens).c_str(),
+                 L("输入", "in"), Human(p.prompt_tokens).c_str(),
+                 L("输出", "out"), Human(p.completion_tokens).c_str(),
+                 L("成功率", "Success"), rate,
+                 L("平均首字", "Avg TTFT"), p.avg_ttfb);
+        ImGui::SetTooltip("%s", tip);
+    }
+}
+
+/// 直方图横轴短标签（各桶上限值；完整区间在悬浮提示里）。
+std::string LatBucketLabel(long long lo, long long hi) {
+    if (hi <= 0) return Compact(lo) + "+";
+    if (lo <= 0) return "<" + Compact(hi);
+    return Compact(hi);
+}
+
+void DrawLatencyHist(const Snapshot& snap, ImVec2 size) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 org = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##lathist", size);
+    const bool hovered = ImGui::IsItemHovered();
+    const ImVec2 mp = ImGui::GetMousePos();
+
+    const auto& buckets = snap.hist.latency;
+    const HistTotal& tot = snap.hist.total;
+    const float pad_l = S(6.0f), pad_r = S(6.0f);
+    const float pad_t = S(34.0f), pad_b = S(20.0f);
+    const float x0 = org.x + pad_l, x1 = org.x + size.x - pad_r;
+    const float y0 = org.y + pad_t, y1 = org.y + size.y - pad_b;
+    const float w = x1 - x0, h = y1 - y0;
+    const ImU32 muted = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const float fs = g_font_small ? g_font_small->FontSize : ImGui::GetFontSize();
+    ImFont* fnt = g_font_small ? g_font_small : ImGui::GetFont();
+
+    long long total_n = 0, vmax = 0;
+    for (const auto& b : buckets) {
+        total_n += b.count;
+        vmax = std::max(vmax, b.count);
+    }
+    dl->AddLine(ImVec2(x0, y1), ImVec2(x1, y1), ImGui::GetColorU32(ImGuiCol_Separator), 1.0f);
+
+    if (buckets.empty() || total_n == 0) {
+        const char* msg = L("暂无延迟样本", "No latency samples");
+        const ImVec2 msz = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, msg);
+        dl->AddText(fnt, fs, ImVec2(org.x + (size.x - msz.x) * 0.5f,
+                                    org.y + (size.y - msz.y) * 0.5f), muted, msg);
+        return;
+    }
+
+    const int n = static_cast<int>(buckets.size());
+    const float slot = w / static_cast<float>(n);
+    const float bw = std::max(S(2.0f), slot * 0.66f);
+
+    int hover_i = -1;
+    float last_lbl_right = -1e9f;
+    if (hovered && w > 0.0f && mp.x >= x0 && mp.x <= x1 &&
+        mp.y >= y0 - S(4.0f) && mp.y <= y1 + S(4.0f)) {
+        hover_i = static_cast<int>((mp.x - x0) / slot);
+        if (hover_i < 0) hover_i = 0;
+        if (hover_i >= n) hover_i = n - 1;
+    }
+    for (int i = 0; i < n; ++i) {
+        const auto& b = buckets[i];
+        const float bh = b.count > 0 ? std::max(S(2.0f), static_cast<float>((double)b.count / (double)vmax) * h)
+                                     : 0.0f;
+        const float x = x0 + slot * i + (slot - bw) * 0.5f;
+        const float bx0 = x0 + slot * i;
+        const float bx1 = x0 + slot * (i + 1);
+        if (hover_i == i)
+            dl->AddRectFilled(ImVec2(bx0, y0), ImVec2(bx1, y1),
+                              U32(ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.09f)));
+        if (bh > 0.0f) {
+            const ImVec4 c = (i == hover_i) ? kAccent : ImVec4(kAccent.x, kAccent.y, kAccent.z, 0.72f);
+            dl->AddRectFilled(ImVec2(x, y1 - bh), ImVec2(x + bw, y1), U32(c), S(1.5f));
+        }
+        const std::string lbl = LatBucketLabel(b.lo_ms, b.hi_ms);
+        const ImVec2 lsz = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, lbl.c_str());
+        const float lx = bx0 + (slot - lsz.x) * 0.5f;
+        if (lx >= last_lbl_right + S(2.0f)) {
+            dl->AddText(fnt, fs, ImVec2(lx, y1 + S(3.0f)), muted, lbl.c_str());
+            last_lbl_right = lx + lsz.x;
+        }
+    }
+
+    auto marker = [&](double val, ImVec4 col, int row, const char* name) {
+        float mx = x1;
+        for (int i = 0; i < n; ++i) {
+            const auto& b = buckets[i];
+            const long long hi = b.hi_ms > 0 ? b.hi_ms : (b.lo_ms * 2 + 1);
+            if (val < (double)hi || i == n - 1) {
+                const double span = (double)(hi - b.lo_ms);
+                double frac = span > 0.0 ? (val - (double)b.lo_ms) / span : 0.5;
+                frac = std::max(0.0, std::min(1.0, frac));
+                mx = x0 + slot * (static_cast<float>(i) + static_cast<float>(frac));
+                break;
+            }
+        }
+        dl->AddLine(ImVec2(mx, y0 - S(2.0f)), ImVec2(mx, y1), U32(col), S(1.5f));
+        char lb[48];
+        snprintf(lb, sizeof(lb), "%s %.0fms", name, val);
+        const ImVec2 tsz = fnt->CalcTextSizeA(fs, FLT_MAX, 0.0f, lb);
+        float tx = mx - tsz.x * 0.5f;
+        tx = std::max(x0, std::min(x1 - tsz.x, tx));
+        dl->AddText(fnt, fs, ImVec2(tx, org.y + S(1.0f) + row * (fs + S(1.0f))), U32(col), lb);
+    };
+    if (tot.requests > 0) {
+        marker(tot.p50_ttfb, kWarn, 0, "P50");
+        marker(tot.p95_ttfb, kBad, 1, "P95");
+    }
+
+    if (hover_i >= 0) {
+        const auto& b = buckets[hover_i];
+        const double pct = total_n > 0 ? 100.0 * (double)b.count / (double)total_n : 0.0;
+        if (b.hi_ms <= 0)
+            ImGui::SetTooltip("%s %s+\n%s %s (%.1f%%)", L("延迟", "Latency"),
+                              Compact(b.lo_ms).c_str(), L("次数", "Count"),
+                              Human(b.count).c_str(), pct);
+        else
+            ImGui::SetTooltip("%s %s–%s ms\n%s %s (%.1f%%)", L("延迟", "Latency"),
+                              Compact(b.lo_ms).c_str(), Compact(b.hi_ms).c_str(),
+                              L("次数", "Count"), Human(b.count).c_str(), pct);
+    }
+}
+
+void DrawTrendCard(const Snapshot& snap, float width, float height) {
+    ImGui::BeginChild("##trend_card", ImVec2(width, height), ImGuiChildFlags_Borders);
+    SectionTitle(L("请求趋势", "Request trend"));
+    const char* m0 = L("请求", "Requests");
+    const char* m1 = L("Token", "Tokens");
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float bw = ImGui::CalcTextSize(m0).x + ImGui::CalcTextSize(m1).x +
+                     st.FramePadding.x * 4.0f + st.ItemSpacing.x * 2.0f;
+    if (ImGui::GetContentRegionAvail().x > bw + S(60.0f)) {
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - bw);
+        if (TogglePill(m0, g_trend_metric == 0)) g_trend_metric = 0;
+        ImGui::SameLine();
+        if (TogglePill(m1, g_trend_metric == 1)) g_trend_metric = 1;
+    }
+    ImGui::Separator();
+    const std::vector<TrendPoint> pts = BuildTrendPoints(snap);
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    DrawTrendChart(pts, g_trend_metric,
+                   ImVec2(std::max(S(60.0f), avail.x), std::max(S(80.0f), avail.y - S(2.0f))));
+    ImGui::EndChild();
+}
+
+void DrawLatencyCard(const Snapshot& snap, float width, float height) {
+    ImGui::BeginChild("##lat_card", ImVec2(width, height), ImGuiChildFlags_Borders);
+    SectionTitle(L("首字延迟分布", "TTFT distribution"));
+    ImGui::Separator();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    DrawLatencyHist(snap, ImVec2(std::max(S(60.0f), avail.x), std::max(S(80.0f), avail.y - S(2.0f))));
+    ImGui::EndChild();
+}
+
+void DrawProviderPerf(const Snapshot& snap, float width, float height) {
+    ImGui::BeginChild("##prov_perf", ImVec2(width, height), ImGuiChildFlags_Borders);
+    SectionTitle(L("服务商表现", "Provider performance"), L("点击行查看明细", "click a row for records"));
+    ImGui::Separator();
+    const auto& groups = snap.hist.provs;
+    if (groups.empty()) {
+        ImGui::TextColored(Muted(), "%s", L("暂无数据", "No data"));
+        ImGui::EndChild();
+        return;
+    }
+    const ImGuiTableFlags tf = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                               ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
+    const long long total_req = std::max(1LL, snap.hist.total.requests);
+    if (ImGui::BeginTable("##pp", 8, tf)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn(L("服务商", "Provider"), ImGuiTableColumnFlags_WidthStretch, S(110.0f));
+        ImGui::TableSetupColumn(L("占比", "Share"), ImGuiTableColumnFlags_WidthFixed, S(36.0f));
+        ImGui::TableSetupColumn(L("请求", "Req"), ImGuiTableColumnFlags_WidthFixed, S(40.0f));
+        ImGui::TableSetupColumn(L("成功率", "OK%"), ImGuiTableColumnFlags_WidthFixed, S(46.0f));
+        ImGui::TableSetupColumn("Tokens", ImGuiTableColumnFlags_WidthFixed, S(52.0f));
+        ImGui::TableSetupColumn(L("平均", "Avg"), ImGuiTableColumnFlags_WidthFixed, S(42.0f));
+        ImGui::TableSetupColumn("P50", ImGuiTableColumnFlags_WidthFixed, S(34.0f));
+        ImGui::TableSetupColumn("P95", ImGuiTableColumnFlags_WidthFixed, S(34.0f));
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const HistGroup& g = groups[i];
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            const std::string sel = Ellipsis(g.name, 30) + "##pr" + std::to_string(i);
+            if (ImGui::Selectable(sel.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                DetailFilter f;
+                f.from_ts = snap.hist.total.from_ts;
+                f.to_ts = snap.hist.total.to_ts > 0 ? snap.hist.total.to_ts + 1 : 0;
+                f.provider = g.name;
+                f.title = g.name;
+                OpenRecords(f);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s\n%s %s · %s %s\n%s %s / %s %s",
+                                  g.name.c_str(),
+                                  L("输入", "in"), Human(g.prompt_tokens).c_str(),
+                                  L("输出", "out"), Human(g.completion_tokens).c_str(),
+                                  L("成功", "ok"), Human(g.ok).c_str(),
+                                  L("失败", "fail"), Human(g.fail).c_str());
+            }
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%.1f%%", 100.0 * (double)g.requests / (double)total_req);
+            ImGui::TableSetColumnIndex(2);
+            ImGui::Text("%s", Human(g.requests).c_str());
+            ImGui::TableSetColumnIndex(3);
+            const double rate = g.requests > 0 ? 100.0 * (double)g.ok / (double)g.requests : 0.0;
+            ImGui::TextColored(rate >= 99.0 ? kGood : (rate >= 90.0 ? kWarn : kBad), "%.1f%%", rate);
+            ImGui::TableSetColumnIndex(4);
+            ImGui::Text("%s", Compact(g.tokens).c_str());
+            ImGui::TableSetColumnIndex(5);
+            if (g.requests > 0) ImGui::Text("%.0f ms", g.avg_ttfb);
+            else ImGui::TextColored(Muted(), "-");
+            ImGui::TableSetColumnIndex(6);
+            ImGui::Text("%.0f", g.p50_ttfb);
+            ImGui::TableSetColumnIndex(7);
+            ImGui::Text("%.0f", g.p95_ttfb);
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndChild();
+}
+
+void DrawModelCard(const Snapshot& snap, float width, float height) {
+    ImGui::BeginChild("##model_card", ImVec2(width, height), ImGuiChildFlags_Borders);
+    SectionTitle(L("模型排行", "Top models"));
+    const char* m0 = L("请求", "Reqs");
+    const char* m1 = L("Token", "Tokens");
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float bw = ImGui::CalcTextSize(m0).x + ImGui::CalcTextSize(m1).x +
+                     st.FramePadding.x * 4.0f + st.ItemSpacing.x * 2.0f;
+    if (ImGui::GetContentRegionAvail().x > bw + S(40.0f)) {
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - bw);
+        if (TogglePill(m0, g_model_metric == 0)) g_model_metric = 0;
+        ImGui::SameLine();
+        if (TogglePill(m1, g_model_metric == 1)) g_model_metric = 1;
+    }
+    ImGui::Separator();
+    auto groups = snap.hist.models;
+    auto val = [&](const HistGroup& g) -> long long {
+        return g_model_metric == 0 ? g.requests : g.tokens;
+    };
+    std::sort(groups.begin(), groups.end(), [&](const HistGroup& a, const HistGroup& b) {
+        const long long va = val(a), vb = val(b);
+        if (va != vb) return va > vb;
+        return a.name < b.name;
+    });
+    if (groups.empty()) {
+        ImGui::TextColored(Muted(), "%s", L("暂无模型调用", "No model calls yet"));
+        ImGui::EndChild();
+        return;
+    }
+    const long long vmax = std::max(1LL, val(groups.front()));
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float row_h = S(24.0f);
+    ImGui::BeginChild("##model_rows", ImVec2(0, std::max(S(40.0f), avail.y - S(2.0f))),
+                      ImGuiChildFlags_None);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (int i = 0; i < static_cast<int>(groups.size()) && i < 30; ++i) {
+        const HistGroup& g = groups[i];
+        ImGui::PushID(i);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        const bool clicked = ImGui::InvisibleButton("##m", ImVec2(w, row_h));
+        const bool hovered = ImGui::IsItemHovered();
+        const float frac = static_cast<float>((double)val(g) / (double)vmax);
+        const float bar_w = std::max(S(3.0f), w * frac);
+        dl->AddRectFilled(ImVec2(p.x, p.y + S(2.0f)), ImVec2(p.x + bar_w, p.y + row_h - S(2.0f)),
+                          U32(ImVec4(kAccent.x, kAccent.y, kAccent.z, hovered ? 0.34f : 0.20f)), S(4.0f));
+        const float text_y = p.y + (row_h - ImGui::GetTextLineHeight()) * 0.5f;
+        const std::string val_s = g_model_metric == 0 ? Human(g.requests) : Compact(g.tokens);
+        const ImVec2 vsz = ImGui::CalcTextSize(val_s.c_str());
+        const float pad_x = S(6.0f);
+        const std::string name = Ellipsis(g.name, 34);
+        dl->PushClipRect(ImVec2(p.x, p.y), ImVec2(p.x + w - vsz.x - pad_x * 2.0f, p.y + row_h), true);
+        dl->AddText(ImVec2(p.x + pad_x, text_y), U32(ImGui::GetStyleColorVec4(ImGuiCol_Text)), name.c_str());
+        dl->PopClipRect();
+        dl->AddText(ImVec2(p.x + w - vsz.x - pad_x, text_y), U32(Muted()), val_s.c_str());
+        if (hovered) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const double rate = g.requests > 0 ? 100.0 * (double)g.ok / (double)g.requests : 0.0;
+            ImGui::SetTooltip(
+                "%s\n%s %s (%s %s / %s %s)\n%s %s (%s %s / %s %s)\n%s %.1f%% · %s %.0f / %.0f / %.0f ms",
+                g.name.c_str(),
+                L("请求", "Requests"), Human(g.requests).c_str(),
+                L("成功", "ok"), Human(g.ok).c_str(),
+                L("失败", "fail"), Human(g.fail).c_str(),
+                L("Token", "Tokens"), Human(g.tokens).c_str(),
+                L("输入", "in"), Human(g.prompt_tokens).c_str(),
+                L("输出", "out"), Human(g.completion_tokens).c_str(),
+                L("成功率", "Success"), rate, L("首字 平均/P50/P95", "TTFT avg/P50/P95"),
+                g.avg_ttfb, g.p50_ttfb, g.p95_ttfb);
+        }
+        if (clicked) {
+            DetailFilter f;
+            f.from_ts = snap.hist.total.from_ts;
+            f.to_ts = snap.hist.total.to_ts > 0 ? snap.hist.total.to_ts + 1 : 0;
+            f.model = g.name;
+            f.title = g.name;
+            OpenRecords(f);
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    ImGui::EndChild();
+}
+
+void DrawRecentCard(const Snapshot& snap, float height) {
+    ImGui::BeginChild("##recent_card", ImVec2(0, height), ImGuiChildFlags_Borders);
+    SectionTitle(L("最近请求", "Recent requests"));
+    const char* f0 = L("全部", "All");
+    const char* f1 = L("仅失败", "Errors");
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float bw = ImGui::CalcTextSize(f0).x + ImGui::CalcTextSize(f1).x +
+                     st.FramePadding.x * 4.0f + st.ItemSpacing.x * 2.0f;
+    if (ImGui::GetContentRegionAvail().x > bw + S(80.0f)) {
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - bw);
+        if (TogglePill(f0, !g_recent_errors_only)) g_recent_errors_only = false;
+        ImGui::SameLine();
+        if (TogglePill(f1, g_recent_errors_only)) g_recent_errors_only = true;
+    }
+    ImGui::Separator();
+    bool any = false;
+    for (const auto& r : snap.recs)
+        if (!g_recent_errors_only || !r.ok) { any = true; break; }
+    if (!any) {
+        ImGui::TextColored(Muted(), "%s", L("暂无请求", "No requests yet"));
+        ImGui::EndChild();
+        return;
+    }
+    const ImGuiTableFlags tf = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                               ImGuiTableFlags_ScrollY;
+    if (ImGui::BeginTable("##recent", 5, tf)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn(L("时间", "Time"), ImGuiTableColumnFlags_WidthFixed, S(80.0f));
+        ImGui::TableSetupColumn(L("状态", "Status"), ImGuiTableColumnFlags_WidthFixed, S(58.0f));
+        ImGui::TableSetupColumn(L("服务商", "Provider"), ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn(L("模型", "Model"), ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn(L("首字", "TTFB"), ImGuiTableColumnFlags_WidthFixed, S(72.0f));
+        ImGui::TableHeadersRow();
+        for (auto it = snap.recs.rbegin(); it != snap.recs.rend(); ++it) {
+            if (g_recent_errors_only && it->ok) continue;
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(ClockText(it->ts).c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextColored(it->ok ? kGood : kBad, "%d", it->status);
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(Ellipsis(it->provider, 26).c_str());
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(Ellipsis(it->model, 32).c_str());
+            ImGui::TableSetColumnIndex(4);
+            if (it->ttfb > 0) ImGui::Text("%ld ms", it->ttfb);
+            else ImGui::TextColored(Muted(), "-");
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndChild();
+}
+
+/// 统计页。
+void PageStats(const Snapshot& snap) {
+    PageHeader(L("统计", "Stats"),
+               L("调用趋势、延迟分布与服务商/模型表现",
+                 "Traffic trends, latency distribution and provider/model performance"));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(Muted(), "%s", L("时间范围", "Range"));
+    ImGui::SameLine();
+    DrawRangePills(false);
+    ImGui::Spacing();
+
+    if (!snap.hist_ok) {
+        if (!snap.connected) {
+            ImGui::TextColored(Muted(), "%s", L("等待核心启动…", "Waiting for the core…"));
+            return;
+        }
+        ImGui::TextColored(kWarn, "%s", L("历史不可用：核心需开启状态库（state_db 不为 off）",
+                                          "History unavailable: the core needs state_db enabled"));
+        ImGui::Spacing();
+        const long long req = snap.meta.requests, ok = snap.meta.ok;
+        const double rate = req > 0 ? 100.0 * (double)ok / (double)req : 0.0;
+        const float gap = S(10.0f);
+        const float w = (ImGui::GetContentRegionAvail().x - 3 * gap) / 4.0f;
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.1f%%", rate);
+        int rpm = 0;
+        const long long now = static_cast<long long>(std::time(nullptr));
+        for (const auto& r : snap.recs)
+            if (r.ts > 0 && now - r.ts <= 60) ++rpm;
+        KpiCard("##lk1", w, Human(req), L("请求总数", "Requests"),
+                std::to_string(rpm) + L(" 次/分", " rpm"), kAccent);
+        ImGui::SameLine(0, gap);
+        KpiCard("##lk2", w, buf, L("成功率", "Success rate"),
+                std::to_string(ok) + L(" 成功 / ", " ok / ") + std::to_string(snap.meta.fail) + L(" 失败", " fail"),
+                rate >= 99.0 ? kGood : (rate >= 90.0 ? kWarn : kBad));
+        ImGui::SameLine(0, gap);
+        KpiCard("##lk3", w, Human(snap.meta.tokens), L("Token 用量", "Tokens"), "prompt + completion", kAccent);
+        ImGui::SameLine(0, gap);
+        KpiCard("##lk4", w, std::to_string(snap.provs.size()), L("服务商", "Providers"),
+                L("实时", "live"), kAccent);
+        ImGui::Spacing();
+        DrawRecentCard(snap, S(220.0f));
+        return;
+    }
+
+    const HistTotal& t = snap.hist.total;
+    const double rate = t.requests > 0 ? 100.0 * (double)t.ok / (double)t.requests : 0.0;
     int rpm = 0;
-    const long long now = static_cast<long long>(time(nullptr));
+    const long long now = static_cast<long long>(std::time(nullptr));
     for (const auto& r : snap.recs)
         if (r.ts > 0 && now - r.ts <= 60) ++rpm;
 
     const float gap = S(10.0f);
-    const float w = (ImGui::GetContentRegionAvail().x - 3 * gap) / 4.0f;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%.1f%%", rate);
-    KpiCard("##k1", w, Human(req), L("请求总数", "Requests"),
-            std::to_string(rpm) + L(" 次/分", " rpm"), kAccent);
+    const float kw = (ImGui::GetContentRegionAvail().x - 3 * gap) / 4.0f;
+    char rbuf[32], ttfb_val[32], ttfb_hint[80], tok_hint[96];
+    snprintf(rbuf, sizeof(rbuf), "%.1f%%", rate);
+    if (t.requests > 0) snprintf(ttfb_val, sizeof(ttfb_val), "%.0f ms", t.avg_ttfb);
+    else snprintf(ttfb_val, sizeof(ttfb_val), "-");
+    snprintf(ttfb_hint, sizeof(ttfb_hint), "P50 %.0f · P95 %.0f ms", t.p50_ttfb, t.p95_ttfb);
+    snprintf(tok_hint, sizeof(tok_hint), "%s %s · %s %s",
+             L("输入", "in"), Compact(t.prompt_tokens).c_str(),
+             L("输出", "out"), Compact(t.completion_tokens).c_str());
+
+    KpiCard("##k1", kw, Human(t.requests), L("请求数", "Requests"),
+            std::to_string(rpm) + L(" 次/分 · ", " rpm · ") + RangeText(g_range_days.load()), kAccent);
     ImGui::SameLine(0, gap);
-    KpiCard("##k2", w, buf, L("成功率", "Success rate"),
-            std::to_string(ok) + L(" 成功 / ", " ok / ") + std::to_string(snap.meta.fail) + L(" 失败", " fail"),
+    KpiCard("##k2", kw, rbuf, L("成功率", "Success rate"),
+            std::to_string(t.ok) + L(" 成功 / ", " ok / ") + std::to_string(t.fail) + L(" 失败", " fail"),
             rate >= 99.0 ? kGood : (rate >= 90.0 ? kWarn : kBad));
     ImGui::SameLine(0, gap);
-    KpiCard("##k3", w, Human(snap.meta.tokens), L("Token 用量", "Tokens"), "prompt + completion", kAccent);
+    KpiCard("##k3", kw, Human(t.tokens), L("Token 用量", "Tokens"), tok_hint, kAccent);
     ImGui::SameLine(0, gap);
-    std::string prov_hint = std::to_string(models) + L(" 个模型 · ", " models · ");
-    prov_hint += cooling ? (std::to_string(cooling) + L(" 冷却", " cooling"))
-                         : std::string(L("无冷却", " no cooling"));
-    KpiCard("##k4", w, std::to_string(snap.provs.size()), L("服务商", "Providers"),
-            prov_hint, disabled ? kWarn : kGood);
+    KpiCard("##k4", kw, ttfb_val, L("首字延迟", "TTFT"), ttfb_hint, kWarn);
 
-    // 告警：冷却 / 停用 / 全失败
-    {
-        if (cooling || disabled || broken) {
-            std::string msg;
-            if (cooling)   msg += std::to_string(cooling) + L(" 家服务商冷却中", " providers cooling");
-            if (disabled) { if (!msg.empty()) msg += " · "; msg += std::to_string(disabled) + L(" 家密钥被停用", " with disabled keys"); }
-            if (broken)   { if (!msg.empty()) msg += " · "; msg += std::to_string(broken) + L(" 家全部失败", " all failing"); }
-            ImGui::TextColored(kWarn, "! %s", msg.c_str());
-        }
-    }
-
+    ImGui::TextColored(Muted(), "%s %d · %s %d · %s %lld",
+                       L("活跃服务商", "Active providers"), t.active_providers,
+                       L("活跃模型", "models"), t.active_models,
+                       L("历史版本", "history rev"), t.rev);
     ImGui::Spacing();
+
     const float avail = ImGui::GetContentRegionAvail().x;
-    const float left = avail * 0.58f - 6.0f;
-    const float right = avail * 0.42f - 6.0f;
+    const float left_w = avail * 0.59f - gap * 0.5f;
+    const float right_w = avail - left_w - gap;
+    DrawTrendCard(snap, left_w, S(222.0f));
+    ImGui::SameLine(0, gap);
+    DrawLatencyCard(snap, right_w, S(222.0f));
 
-    ImGui::BeginChild("##ov_left", ImVec2(left, 0), ImGuiChildFlags_Borders);
-    SectionTitle(L("服务商健康", "Provider health"));
-    ImGui::Separator();
-    if (snap.provs.empty()) {
-        ImGui::TextColored(Muted(), "%s", snap.connected
-            ? L("还没有配置服务商", "No providers configured")
-            : L("等待核心启动…", "Waiting for the core…"));
-    } else {
-        for (size_t i = 0; i < snap.provs.size(); ++i) {
-            const auto& p = snap.provs[i];
-            ImGui::PushID(static_cast<int>(i));
-            DotInline(ProviderColor(p));
-            ImGui::SameLine();
-            ImGui::TextUnformatted(Ellipsis(p.name, 22).c_str());
-            ImGui::SameLine();
-            ImGui::TextColored(Muted(), "%d ok / %d fail", p.ok, p.fail);
-            ImGui::SameLine();
-            if (p.latency > 0) ImGui::TextColored(Muted(), "%d ms", p.latency);
-            // 配额进度条
-            if (p.rpm_limit > 0) {
-                const float f = std::min(1.0f, static_cast<float>(p.rpm_used) / static_cast<float>(p.rpm_limit));
-                ImGui::SameLine();
-                ImGui::ProgressBar(f, ImVec2(S(90.0f), S(8.0f)), "");
-                ImGui::SameLine();
-                ImGui::TextColored(Muted(), "rpm");
-            }
-            ImGui::PopID();
-        }
-    }
-    ImGui::EndChild();
-
-    ImGui::SameLine();
-    ImGui::BeginChild("##ov_right", ImVec2(right, 0), ImGuiChildFlags_Borders);
-    SectionTitle(L("首字延迟趋势", "First-token latency"));
-    ImGui::Separator();
-    std::vector<float> bars;
-    for (const auto& r : snap.recs) bars.push_back(static_cast<float>(r.ttfb));
-    if (bars.empty()) {
-        ImGui::TextColored(Muted(), "%s", L("暂无请求", "No requests yet"));
-    } else {
-        SparkBars(bars, kAccent, ImVec2(ImGui::GetContentRegionAvail().x, S(78.0f)));
-        long peak = 0, sum = 0;
-        for (const auto& r : snap.recs) { peak = std::max(peak, r.ttfb); sum += r.ttfb; }
-        ImGui::TextColored(Muted(), "%s %ld ms · %s %ld ms",
-                           L("峰值", "peak"), peak, L("平均", "avg"), sum / (long)snap.recs.size());
-    }
     ImGui::Spacing();
-    SectionTitle(L("最近请求", "Recent requests"));
-    ImGui::Separator();
-    int shown = 0;
-    for (auto it = snap.recs.rbegin(); it != snap.recs.rend() && shown < 8; ++it, ++shown) {
-        ImGui::TextColored(it->ok ? kGood : kBad, "%d", it->status);
-        ImGui::SameLine(0, 10);
-        ImGui::TextColored(Muted(), "%s", ClockText(it->ts).c_str());
-        ImGui::SameLine(0, 10);
-        ImGui::TextUnformatted(Ellipsis(it->provider + " / " + it->model, 28).c_str());
-        ImGui::SameLine();
-        ImGui::TextColored(Muted(), "%ld ms", it->ttfb);
-    }
-    if (snap.recs.empty()) ImGui::TextColored(Muted(), "%s", L("暂无请求", "No requests yet"));
-    ImGui::EndChild();
+    DrawProviderPerf(snap, left_w, S(230.0f));
+    ImGui::SameLine(0, gap);
+    DrawModelCard(snap, right_w, S(230.0f));
+
+    ImGui::Spacing();
+    DrawRecentCard(snap, S(196.0f));
 }
 
 /// 服务商页。
@@ -1589,133 +2516,368 @@ void PageModels(const Snapshot& snap) {
 
 /// 历史页。
 void PageHistory(const Snapshot& snap) {
-    PageHeader(L("调用历史", "Call history"), L("核心落库后的按天/按服务商/按模型汇总", "Daily, per-provider and per-model totals"));
-    SectionTitle(L("汇总", "Summary"));
-    const int days = g_hist_days.load();
-    static const int kDays[] = {7, 30, 90, 365};
-    for (int d : kDays) {
-        const bool sel = (d == days);
-        const std::string lbl = std::to_string(d) + L(" 天", "d");
-        ImGui::SameLine();
-        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
-        if (ImGui::SmallButton(lbl.c_str()) && !sel) {
-            g_hist_days.store(d);
-            g_force_refresh.store(true);
-        }
-        if (sel) ImGui::PopStyleColor();
-    }
+    PageHeader(L("调用历史", "Call history"),
+               L("按小时/按天/按服务商/按模型的持久化汇总，点击行查看明细",
+                 "Persistent hourly, daily, per-provider and per-model totals — click a row for records"));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(Muted(), "%s", L("时间范围", "Range"));
     ImGui::SameLine();
+    DrawRangePills(true);
+    ImGui::SameLine(0, S(12.0f));
     if (ImGui::SmallButton(L("导出 CSV", "Export CSV"))) ExportCsv(snap);
+    ImGui::SameLine();
+    if (ImGui::SmallButton(L("全部明细", "All records"))) {
+        DetailFilter f;
+        f.from_ts = snap.hist.total.from_ts;
+        f.to_ts = snap.hist.total.to_ts > 0 ? snap.hist.total.to_ts + 1 : 0;
+        f.title = RangeText(g_range_days.load());
+        OpenRecords(f);
+    }
     ImGui::Separator();
     if (!snap.hist_ok) {
-        ImGui::TextColored(kWarn, "%s", L("历史不可用：核心需开启状态库（state_db 不为 off）且至少有一条调用记录",
-                                          "History unavailable: the core needs state_db enabled and at least one recorded call"));
+        ImGui::TextColored(kWarn, "%s", snap.connected
+            ? L("历史不可用：核心需开启状态库（state_db 不为 off）",
+                "History unavailable: the core needs state_db enabled")
+            : L("等待核心启动…", "Waiting for the core…"));
         return;
     }
-    const auto& t = snap.hist_total;
-    ImGui::Text(L("近 %ld 天 · 请求 %s · 成功 %s · 失败 %s · token %s",
-                  "Last %ld days · requests %s · ok %s · fail %s · tokens %s"),
-                t.days, Human(t.requests).c_str(), Human(t.ok).c_str(),
-                Human(t.fail).c_str(), Human(t.tokens).c_str());
+
+    const auto& h = snap.hist;
+    const HistTotal& t = h.total;
+    ImGui::TextColored(Muted(), "%s", L("汇总", "Summary"));
+    ImGui::SameLine();
+    ImGui::Text(L("请求 %s · 成功 %s · 失败 %s · 输入 %s / 输出 %s tokens · 首字 平均 %.0f ms · P50 %.0f ms · P95 %.0f ms",
+                  "Requests %s · ok %s · fail %s · in %s / out %s tokens · TTFT avg %.0f ms · P50 %.0f ms · P95 %.0f ms"),
+                Human(t.requests).c_str(), Human(t.ok).c_str(), Human(t.fail).c_str(),
+                Human(t.prompt_tokens).c_str(), Human(t.completion_tokens).c_str(),
+                t.avg_ttfb, t.p50_ttfb, t.p95_ttfb);
     ImGui::Separator();
 
     const float sy = ImGui::GetStyle().ItemSpacing.y;
-    const float total = ImGui::GetContentRegionAvail().y;
-    float child_h = (total - sy * 2.0f) / 3.0f;
-    if (child_h < S(120.0f)) child_h = S(120.0f);
+    const float total_h = ImGui::GetContentRegionAvail().y;
+    float child_h = (total_h - sy * 2.0f) / 3.0f;
+    if (child_h < S(130.0f)) child_h = S(130.0f);
     const ImGuiTableFlags htf = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                 ImGuiTableFlags_ScrollY;
-    const float colw_s = S(72.0f), colw_l = S(96.0f), colw_m = S(96.0f);
+    const float cw_s = S(64.0f), cw_m = S(74.0f), cw_l = S(84.0f);
 
+    // 1) 按小时（24h）/ 按天
     ImGui::BeginChild("##h1", ImVec2(0, child_h), ImGuiChildFlags_Borders);
-    SectionTitle(L("按天", "By day"));
+    SectionTitle(t.days == 1 ? L("按小时", "By hour") : L("按天", "By day"),
+                 L("点击行查看该时段明细", "click a row to inspect records"));
     ImGui::Separator();
-    if (ImGui::BeginTable("##hd", 5, htf)) {
+    if (ImGui::BeginTable("##hd", 7, htf)) {
         ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn(L("日期", "Date"), ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(L("请求", "Req"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn(L("成功", "OK"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn(L("失败", "Fail"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn("Token", ImGuiTableColumnFlags_WidthFixed, colw_l);
+        ImGui::TableSetupColumn(t.days == 1 ? L("小时", "Hour") : L("日期", "Date"),
+                                ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn(L("请求", "Req"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("成功", "OK"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("失败", "Fail"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("输入", "In"), ImGuiTableColumnFlags_WidthFixed, cw_m);
+        ImGui::TableSetupColumn(L("输出", "Out"), ImGuiTableColumnFlags_WidthFixed, cw_m);
+        ImGui::TableSetupColumn(L("平均首字", "Avg TTFT"), ImGuiTableColumnFlags_WidthFixed, cw_l);
         ImGui::TableHeadersRow();
-        for (const auto& d : snap.hist_daily) {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(d.date.c_str());
-            ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%ld", d.requests);
-            ImGui::TableSetColumnIndex(2);
-            ImGui::TextColored(kGood, "%ld", d.ok);
-            ImGui::TableSetColumnIndex(3);
-            ImGui::TextColored(d.fail ? kBad : Muted(), "%ld", d.fail);
-            ImGui::TableSetColumnIndex(4);
-            ImGui::Text("%s", Compact(d.tokens).c_str());
+        if (t.days == 1) {
+            for (const auto& r : h.hours) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                const std::string lbl = HourBucketText(r.hour_ts);
+                if (ImGui::Selectable((lbl + "##hr").c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                    DetailFilter f;
+                    f.from_ts = r.hour_ts;
+                    f.to_ts = r.hour_ts + 3600;
+                    f.title = lbl;
+                    OpenRecords(f);
+                }
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Text("%s", Human(r.requests).c_str());
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextColored(kGood, "%s", Human(r.ok).c_str());
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextColored(r.fail ? kBad : Muted(), "%s", Human(r.fail).c_str());
+                ImGui::TableSetColumnIndex(4);
+                ImGui::Text("%s", Compact(r.prompt_tokens).c_str());
+                ImGui::TableSetColumnIndex(5);
+                ImGui::Text("%s", Compact(r.completion_tokens).c_str());
+                ImGui::TableSetColumnIndex(6);
+                if (r.requests > 0) ImGui::Text("%.0f ms", r.avg_ttfb);
+                else ImGui::TextColored(Muted(), "-");
+            }
+        } else {
+            for (const auto& d : h.daily) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                if (ImGui::Selectable((d.date + "##dr").c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                    DetailFilter f;
+                    if (DayBounds(d.date, f.from_ts, f.to_ts)) {
+                        f.title = d.date;
+                        OpenRecords(f);
+                    }
+                }
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Text("%s", Human(d.requests).c_str());
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextColored(kGood, "%s", Human(d.ok).c_str());
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextColored(d.fail ? kBad : Muted(), "%s", Human(d.fail).c_str());
+                ImGui::TableSetColumnIndex(4);
+                ImGui::Text("%s", Compact(d.prompt_tokens).c_str());
+                ImGui::TableSetColumnIndex(5);
+                ImGui::Text("%s", Compact(d.completion_tokens).c_str());
+                ImGui::TableSetColumnIndex(6);
+                if (d.requests > 0) ImGui::Text("%.0f ms", d.avg_ttfb);
+                else ImGui::TextColored(Muted(), "-");
+            }
         }
         ImGui::EndTable();
     }
     ImGui::EndChild();
 
+    // 2) 按服务商
     ImGui::BeginChild("##h2", ImVec2(0, child_h), ImGuiChildFlags_Borders);
-    SectionTitle(L("按服务商", "By provider"));
+    SectionTitle(L("按服务商", "By provider"), L("点击行查看明细", "click a row for records"));
     ImGui::Separator();
-    if (ImGui::BeginTable("##hp", 6, htf)) {
+    if (ImGui::BeginTable("##hp", 9, htf)) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn(L("服务商", "Provider"), ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(L("请求", "Req"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn(L("成功", "OK"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn(L("失败", "Fail"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn("Token", ImGuiTableColumnFlags_WidthFixed, colw_l);
-        ImGui::TableSetupColumn(L("首字", "TTFB"), ImGuiTableColumnFlags_WidthFixed, colw_m);
+        ImGui::TableSetupColumn(L("请求", "Req"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("成功", "OK"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("失败", "Fail"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("输入", "In"), ImGuiTableColumnFlags_WidthFixed, cw_m);
+        ImGui::TableSetupColumn(L("输出", "Out"), ImGuiTableColumnFlags_WidthFixed, cw_m);
+        ImGui::TableSetupColumn(L("平均", "Avg"), ImGuiTableColumnFlags_WidthFixed, cw_l);
+        ImGui::TableSetupColumn("P50", ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn("P95", ImGuiTableColumnFlags_WidthFixed, cw_s);
         ImGui::TableHeadersRow();
-        for (const auto& g : snap.hist_provs) {
+        for (const auto& g : h.provs) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(g.name.c_str());
+            if (ImGui::Selectable((g.name + "##pv").c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                DetailFilter f;
+                f.from_ts = t.from_ts;
+                f.to_ts = t.to_ts > 0 ? t.to_ts + 1 : 0;
+                f.provider = g.name;
+                f.title = g.name;
+                OpenRecords(f);
+            }
             ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%ld", g.requests);
+            ImGui::Text("%s", Human(g.requests).c_str());
             ImGui::TableSetColumnIndex(2);
-            ImGui::TextColored(kGood, "%ld", g.ok);
+            ImGui::TextColored(kGood, "%s", Human(g.ok).c_str());
             ImGui::TableSetColumnIndex(3);
-            ImGui::TextColored(g.fail ? kBad : Muted(), "%ld", g.fail);
+            ImGui::TextColored(g.fail ? kBad : Muted(), "%s", Human(g.fail).c_str());
             ImGui::TableSetColumnIndex(4);
-            ImGui::Text("%s", Compact(g.tokens).c_str());
+            ImGui::Text("%s", Compact(g.prompt_tokens).c_str());
             ImGui::TableSetColumnIndex(5);
-            ImGui::Text("%ld ms", g.avg_ttfb);
+            ImGui::Text("%s", Compact(g.completion_tokens).c_str());
+            ImGui::TableSetColumnIndex(6);
+            if (g.requests > 0) ImGui::Text("%.0f ms", g.avg_ttfb);
+            else ImGui::TextColored(Muted(), "-");
+            ImGui::TableSetColumnIndex(7);
+            ImGui::Text("%.0f", g.p50_ttfb);
+            ImGui::TableSetColumnIndex(8);
+            ImGui::Text("%.0f", g.p95_ttfb);
         }
         ImGui::EndTable();
     }
     ImGui::EndChild();
 
+    // 3) 按模型
     ImGui::BeginChild("##h3", ImVec2(0, child_h), ImGuiChildFlags_Borders);
-    SectionTitle(L("按模型", "By model"));
+    SectionTitle(L("按模型", "By model"), L("点击行查看明细", "click a row for records"));
     ImGui::Separator();
-    if (ImGui::BeginTable("##hm", 6, htf)) {
+    if (ImGui::BeginTable("##hm", 9, htf)) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn(L("模型", "Model"), ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(L("请求", "Req"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn(L("成功", "OK"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn(L("失败", "Fail"), ImGuiTableColumnFlags_WidthFixed, colw_s);
-        ImGui::TableSetupColumn("Token", ImGuiTableColumnFlags_WidthFixed, colw_l);
-        ImGui::TableSetupColumn(L("首字", "TTFB"), ImGuiTableColumnFlags_WidthFixed, colw_m);
+        ImGui::TableSetupColumn(L("请求", "Req"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("成功", "OK"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("失败", "Fail"), ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn(L("输入", "In"), ImGuiTableColumnFlags_WidthFixed, cw_m);
+        ImGui::TableSetupColumn(L("输出", "Out"), ImGuiTableColumnFlags_WidthFixed, cw_m);
+        ImGui::TableSetupColumn(L("平均", "Avg"), ImGuiTableColumnFlags_WidthFixed, cw_l);
+        ImGui::TableSetupColumn("P50", ImGuiTableColumnFlags_WidthFixed, cw_s);
+        ImGui::TableSetupColumn("P95", ImGuiTableColumnFlags_WidthFixed, cw_s);
         ImGui::TableHeadersRow();
-        for (const auto& g : snap.hist_models) {
+        for (const auto& g : h.models) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
-            ImGui::TextUnformatted(g.name.c_str());
+            if (ImGui::Selectable((g.name + "##md").c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                DetailFilter f;
+                f.from_ts = t.from_ts;
+                f.to_ts = t.to_ts > 0 ? t.to_ts + 1 : 0;
+                f.model = g.name;
+                f.title = g.name;
+                OpenRecords(f);
+            }
             ImGui::TableSetColumnIndex(1);
-            ImGui::Text("%ld", g.requests);
+            ImGui::Text("%s", Human(g.requests).c_str());
             ImGui::TableSetColumnIndex(2);
-            ImGui::TextColored(kGood, "%ld", g.ok);
+            ImGui::TextColored(kGood, "%s", Human(g.ok).c_str());
             ImGui::TableSetColumnIndex(3);
-            ImGui::TextColored(g.fail ? kBad : Muted(), "%ld", g.fail);
+            ImGui::TextColored(g.fail ? kBad : Muted(), "%s", Human(g.fail).c_str());
             ImGui::TableSetColumnIndex(4);
-            ImGui::Text("%s", Compact(g.tokens).c_str());
+            ImGui::Text("%s", Compact(g.prompt_tokens).c_str());
             ImGui::TableSetColumnIndex(5);
-            ImGui::Text("%ld ms", g.avg_ttfb);
+            ImGui::Text("%s", Compact(g.completion_tokens).c_str());
+            ImGui::TableSetColumnIndex(6);
+            if (g.requests > 0) ImGui::Text("%.0f ms", g.avg_ttfb);
+            else ImGui::TextColored(Muted(), "-");
+            ImGui::TableSetColumnIndex(7);
+            ImGui::Text("%.0f", g.p50_ttfb);
+            ImGui::TableSetColumnIndex(8);
+            ImGui::Text("%.0f", g.p95_ttfb);
         }
         ImGui::EndTable();
     }
     ImGui::EndChild();
+}
+
+/// 记录明细弹窗：分页加载，可切全部/成功/失败。
+void DrawRecordsModal() {
+    const std::string title = std::string(L("记录明细", "Records")) + "###records_modal";
+    if (g_records_open) {
+        ImGui::OpenPopup(title.c_str());
+        g_records_open = false;
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const ImVec2 wsize(std::min(S(860.0f), vp->WorkSize.x - S(60.0f)),
+                       std::min(S(580.0f), vp->WorkSize.y - S(60.0f)));
+    ImGui::SetNextWindowSize(wsize, ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal(title.c_str(), nullptr, ImGuiWindowFlags_NoSavedSettings)) return;
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    ImGui::PushFont(g_font_sec);
+    ImGui::TextUnformatted(g_detail.title.empty() ? L("记录明细", "Records") : g_detail.title.c_str());
+    ImGui::PopFont();
+    ImGui::SameLine();
+    std::string scope;
+    if (g_detail.provider.empty() && g_detail.model.empty() && g_detail.from_ts > 0 &&
+        g_detail.to_ts > g_detail.from_ts && g_detail.to_ts - g_detail.from_ts <= 86400 * 2) {
+        scope = DateTimeText(g_detail.from_ts) + " – " + DateTimeText(g_detail.to_ts);
+    } else {
+        scope = RangeText(g_range_days.load());
+    }
+    ImGui::TextColored(Muted(), "%s", scope.c_str());
+    ImGui::Separator();
+
+    auto refetch = [&](int ok_filter) {
+        g_detail.ok_filter = ok_filter;
+        {
+            std::lock_guard<std::mutex> lk(g_rec_mu);
+            g_rec_state.page = HistRecPage();
+        }
+        RequestRecords(g_detail.from_ts, g_detail.to_ts, g_detail.provider, g_detail.model,
+                       ok_filter, 0, false);
+    };
+    if (TogglePill(L("全部", "All"), g_detail.ok_filter == -1)) refetch(-1);
+    ImGui::SameLine();
+    if (TogglePill(L("成功", "OK"), g_detail.ok_filter == 1)) refetch(1);
+    ImGui::SameLine();
+    if (TogglePill(L("失败", "Failed"), g_detail.ok_filter == 0)) refetch(0);
+    if (!g_detail.provider.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(Muted(), "· %s %s", L("服务商", "provider"),
+                           Ellipsis(g_detail.provider, 24).c_str());
+    }
+    if (!g_detail.model.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(Muted(), "· %s %s", L("模型", "model"),
+                           Ellipsis(g_detail.model, 32).c_str());
+    }
+    const char* close_label = L("关闭", "Close");
+    const float cw = ImGui::CalcTextSize(close_label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    if (ImGui::GetContentRegionAvail().x > cw + S(20.0f)) {
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - cw);
+        if (ImGui::SmallButton(close_label)) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+    }
+
+    RecordState rs;
+    {
+        std::lock_guard<std::mutex> lk(g_rec_mu);
+        rs.loading = g_rec_state.loading;
+        rs.ok = g_rec_state.ok;
+        rs.available = g_rec_state.available;
+        rs.page = g_rec_state.page;
+    }
+
+    if (!rs.available) {
+        ImGui::Spacing();
+        ImGui::TextColored(kWarn, "%s",
+                           L("状态库未启用，没有调用记录可查", "State DB disabled — no records available"));
+        ImGui::EndPopup();
+        return;
+    }
+    if (rs.loading && rs.page.rows.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(Muted(), "%s", L("加载中…", "Loading…"));
+    }
+
+    const float footer_h = ImGui::GetTextLineHeightWithSpacing() + S(10.0f);
+    const float table_h = std::max(S(80.0f), ImGui::GetContentRegionAvail().y - footer_h);
+    const ImGuiTableFlags tf = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                               ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
+    if (ImGui::BeginTable("##rec_tbl", 7, tf, ImVec2(0, table_h))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn(L("时间", "Time"), ImGuiTableColumnFlags_WidthFixed, S(118.0f));
+        ImGui::TableSetupColumn(L("状态", "Status"), ImGuiTableColumnFlags_WidthFixed, S(56.0f));
+        ImGui::TableSetupColumn(L("服务商", "Provider"), ImGuiTableColumnFlags_WidthStretch, S(110.0f));
+        ImGui::TableSetupColumn(L("模型", "Model"), ImGuiTableColumnFlags_WidthStretch, S(150.0f));
+        ImGui::TableSetupColumn(L("首字", "TTFB"), ImGuiTableColumnFlags_WidthFixed, S(66.0f));
+        ImGui::TableSetupColumn("In / Out", ImGuiTableColumnFlags_WidthFixed, S(108.0f));
+        ImGui::TableSetupColumn(L("来源", "Source"), ImGuiTableColumnFlags_WidthFixed, S(68.0f));
+        ImGui::TableHeadersRow();
+        for (const auto& r : rs.page.rows) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(DateTimeText(r.ts).c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextColored(r.ok ? kGood : kBad, "%d", r.status);
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextUnformatted(Ellipsis(r.provider, 22).c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.provider.c_str());
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextUnformatted(Ellipsis(r.model, 34).c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.model.c_str());
+            ImGui::TableSetColumnIndex(4);
+            if (r.ttfb_ms > 0) ImGui::Text("%d ms", r.ttfb_ms);
+            else ImGui::TextColored(Muted(), "-");
+            ImGui::TableSetColumnIndex(5);
+            ImGui::Text("%s / %s", Compact(r.prompt_tokens).c_str(),
+                        Compact(r.completion_tokens).c_str());
+            ImGui::TableSetColumnIndex(6);
+            ImGui::TextUnformatted(r.source.c_str());
+        }
+        ImGui::EndTable();
+    }
+    if (!rs.loading && rs.page.rows.empty())
+        ImGui::TextColored(Muted(), "%s", L("没有匹配的记录", "No matching records"));
+
+    char foot[128];
+    snprintf(foot, sizeof(foot), "%s %s / %s", L("已加载", "Loaded"),
+             Human(static_cast<long long>(rs.page.rows.size())).c_str(),
+             Human(rs.page.total).c_str());
+    if (rs.loading) {
+        ImGui::TextColored(Muted(), "%s %s", foot, L("· 加载中…", "· loading…"));
+    } else {
+        ImGui::TextColored(Muted(), "%s", foot);
+    }
+    if (!rs.loading && static_cast<long long>(rs.page.rows.size()) < rs.page.total) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(L("加载更多", "Load more"))) {
+            RequestRecords(g_detail.from_ts, g_detail.to_ts, g_detail.provider, g_detail.model,
+                           g_detail.ok_filter, static_cast<int>(rs.page.rows.size()), true);
+        }
+    }
+    ImGui::EndPopup();
 }
 
 /// 在线测试页：直接打本机网关（流式），验证整条链路。
@@ -1940,7 +3102,7 @@ void RenderUI(bool& running) {
     ImGui::BeginChild("##content", ImVec2(0, body_h), ImGuiChildFlags_Borders);
     DisconnectedBanner(snap);
     switch (g_page) {
-        case Page::Overview:  PageOverview(snap);  break;
+        case Page::Overview:  PageStats(snap);     break;
         case Page::Providers: PageProviders(snap); break;
         case Page::Models:    PageModels(snap);    break;
         case Page::History:   PageHistory(snap);   break;
@@ -2000,6 +3162,7 @@ void RenderUI(bool& running) {
         }
         ImGui::EndPopup();
     }
+    DrawRecordsModal();
     DrawToastOverlay();
     ImGui::End();
 }
@@ -2106,7 +3269,7 @@ int main(int argc, char* argv[]) {
     // 常用简体字表漏了个别界面用字（如“屏”），用 Builder 补上。
     ImFontGlyphRangesBuilder glyph_builder;
     glyph_builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
-    glyph_builder.AddText("屏…—");
+    glyph_builder.AddText("屏…—–统计趋势活跃排行明细加载更多仅输入输出占比分位延迟分布表现筛选导出刷新服务商成功率首字用量总览暂无数据全部成功失败按小时天模型调用历史记录查看该时段加载中已连接离线暂停继续胶囊");
     static ImVector<ImWchar> zh_ranges;
     glyph_builder.BuildRanges(&zh_ranges);
     const ImWchar* zh = zh_ranges.Data;

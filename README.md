@@ -23,6 +23,7 @@
 | M4.5 | 上游 HTTP/SOCKS 代理，可按 provider 覆盖或绕过 | 完成 |
 | M4.7 | 调用历史落库 + 原版 FreeLLMAPI 数据导入 + 历史聚合接口 | 完成 |
 | M4.8 | 打开就能用：核心首次运行自动生成默认配置；界面自动拉起核心、设置持久化、上游详情弹窗 | 完成（Windows 实测） |
+| M4.9 | 存储层 v2：维度表 + 按天/小时预聚合 + TTFB 直方图，历史永久保留；丰富统计页/历史下钻/明细弹窗；历史按版本号按需刷新 | 完成（Windows 实测） |
 | M4 | 托盘图标、Windows SCM 服务 | 待做（需要 Windows 侧编译验证） |
 
 ## 两个可执行文件
@@ -30,7 +31,7 @@
 | 文件 | 作用 |
 |---|---|
 | `SimpleLLMAPI.exe` | 核心：HTTP 网关 + CLI，无界面，可单独部署 |
-| `SimpleLLMAPI-UI.exe` | SDL3 + Dear ImGui 控制台：左侧导航 + 五个页面（概览 / 服务商 / 模型 / 历史 / 在线测试），中英双语，700ms 轮询 `/api/stats` 与 `/api/history`，只管显示，不参与转发 |
+| `SimpleLLMAPI-UI.exe` | SDL3 + Dear ImGui 控制台：左侧导航 + 五个页面（统计 / 服务商 / 模型 / 历史 / 在线测试），中英双语，约 1 秒轮询 `/api/stats`，历史数据按落库版本号 `history_rev` 变化才刷新，只管显示，不参与转发 |
 
 ## 快速开始
 
@@ -107,10 +108,12 @@ for chunk in stream:
 | GET | `/healthz` | 存活与 provider 数量（唯一免鉴权的路径） |
 | GET | `/v1/models` | 所有已配置模型 |
 | POST | `/v1/chat/completions` | 支持 `stream: true`，上游 SSE 逐块透传 |
-| GET | `/api/stats` | 运行状态：provider 冷却/配额（rpm/rpd/tpm）/延迟、按模型统计、累计 token、最近 40 次尝试（JSON） |
+| GET | `/api/stats` | 运行状态：provider 冷却/配额（rpm/rpd/tpm）/延迟、按模型统计、累计 token、最近 40 次尝试、`history_rev`（JSON） |
 | GET | `/api/stats?format=tsv` | 同上，扁平 TSV，界面用这个（`text/tab-separated-values`） |
-| GET | `/api/history?days=N` | 调用历史聚合：总计 / 按天 / 按 provider / 按 model（默认 30 天，最多 365） |
-| GET | `/api/history?days=N&format=tsv` | 同上，扁平 TSV（`#total` / `#daily` / `#providers` / `#models` 四段） |
+| GET | `/api/history?range=24h\|7d\|30d\|90d\|365d\|all` | 调用历史聚合（兼容 `days=N`，`days=0`/`range=all` 表示全部，不再限制 365 天）：总计 / 按小时（24h）/ 按天 / 按 provider / 按 model / 延迟分布 |
+| GET | `/api/history?range=...&format=tsv` | 同上，扁平 TSV，分 `#meta` / `#total` / `#hourly` / `#daily` / `#providers` / `#models` / `#latency` 段 |
+| GET | `/api/history/records?limit=100&offset=0&from=&to=&provider=&model=&ok=` | 原始调用记录分页（最新在前，`limit` 上限 500，`ok=1/0` 过滤成功/失败） |
+| GET | `/api/history/records?...&format=tsv` | 同上，扁平 TSV（`#meta` + `#records`），供界面明细弹窗用 |
 | GET | `/` | 服务信息 |
 
 `model` 支持：
@@ -269,17 +272,24 @@ proxy = "off"                         # 这家直连，绕过全局代理（off/
 
 - **顶栏**：连接状态、核心版本 / 端口 / 运行时长；右侧一键复制接口地址、暂停/继续、立即刷新、
   亮/暗主题、语言切换、全屏。
-- 〔概览〕页：
-  - 四张 KPI 卡：请求总数（含每分钟请求数）、成功率、Token 用量、服务商数（模型数 / 冷却数）
-  - 告警条：冷却中 / 密钥被停用 / 全部失败的上游数量
-  - 左侧服务商健康：状态点、成功/失败、延迟、rpm 配额进度条
-  - 右侧首字延迟趋势柱状图 + 最近请求列表（状态码、时间、上游/模型、首字延迟）
+- 〔统计〕页：
+  - 顶部时间范围切换：24 小时前 / 7 天 / 30 天 / 90 天 / 全部（24h 按小时桶展示 24 根柱，其余按自然日）
+  - 四张 KPI 卡：请求数（含每分钟请求数）、成功率（成功/失败数）、Token 用量（输入/输出拆分）、首字延迟（平均 / P50 / P95），下方一行活跃服务商/模型数与历史版本
+  - 请求趋势卡：请求（成功/失败堆叠）与 Token（输入/输出堆叠）两种指标切换，悬浮显示该时段明细
+  - 首字延迟分布卡：10 档直方图 + P50/P95 标记线，悬浮查看区间、次数与占比
+  - 服务商表现表：占比、请求、成功率、Tokens、平均、P50、P95，悬浮看输入/输出/成功/失败，**点击行**下钻该服务商明细
+  - 模型排行：按请求或 Token 排序的横向条形榜，**点击**下钻该模型明细
+  - 最近请求：全部 / 仅失败切换，按时间倒序
 - 〔服务商〕页：可搜索的实时表格（状态、模型/密钥数、成功失败、延迟、rpm/rpd/tpm 配额）；
   **单击上游名**弹出详情（地址、模型/密钥数、成功失败与延迟、配额、冷却/停用，可复制地址，
   Esc 关闭），**双击上游名**复制 base_url。
 - 〔模型〕页：可滚动的可用模型目录（来自 `/v1/models`，**单击模型名复制**）；下方模型实时指标表
   （调用数、错误数、成功率、平均首字延迟）。
-- 〔历史〕页：7 / 30 / 90 / 365 天窗口切换，汇总数字 + 按天 / 按服务商 / 按模型三张表，可导出 CSV。
+- 〔历史〕页：
+  - 范围切换 24 小时 / 7 / 30 / 90 / 365 天 / 全部，一键导出 CSV（含逐日/逐小时、服务商、模型明细）与「全部明细」
+  - 汇总行：请求 / 成功 / 失败 / 输入输出 Token / 首字平均、P50、P95
+  - 按小时（24h）或按天、按服务商、按模型三张表，**点击任意行**下钻对应时段 / 服务商 / 模型的调用明细
+- 记录明细弹窗：全部 / 成功 / 失败过滤，分页「加载更多」（每页 100 条），展示时间、状态码、服务商、模型、首字、输入/输出、来源；Esc 关闭
 - 〔在线测试〕页：直接打本机网关发流式请求，实时显示首字延迟、分片数、总耗时与生成内容，
   可随时取消、跟随滚动、复制结果。
 - 未连接核心时内容区顶部显示提示条（需要 token / 核心未连接），并自动尝试拉起核心。
@@ -295,9 +305,14 @@ proxy = "off"                         # 这家直连，绕过全局代理（off/
   下次启动自动恢复；窗口默认居中并记住上次尺寸。
 - **核心零配置**：配置文件不存在时自动生成带注释的默认配置。
 
-取数在独立线程里做：700ms 一次 HTTP（libcurl），同时取 `/api/stats`、`/v1/models` 与
-`/api/history?days=N`，拿到结果后加锁换掉快照；界面线程只读快照，不碰网络 IO。核心没启动时只显示
-"核心未连接"，不阻塞、不重试风暴。
+取数在独立线程里做（libcurl），界面线程只读加锁快照，不碰网络 IO：
+
+- `/api/stats`：约 1 秒一次（暂停时停止）
+- `/v1/models`：每 30 秒一次，重连/手动刷新时立即拉
+- `/api/history`：不再定时轮询。仅在重连、手动刷新、切换时间范围，或发现 `history_rev` 变化（且距上次拉取 ≥ 2 秒）时刷新，空闲时对核心几乎零额外查询
+- 明细查询由界面发起，轮询线程代跑并按序号丢弃过期响应；「加载更多」增量追加
+
+核心没启动时只显示 "核心未连接"，不阻塞、不重试风暴。
 
 快捷键：`Ctrl+C` 复制地址、`空格` 暂停/继续刷新、`F5` 立即刷新、`Ctrl+W` 全屏、`Ctrl+Q` 退出
 （输入框聚焦时不触发复制地址 / 空格 / F5）。
@@ -308,7 +323,7 @@ proxy = "off"                         # 这家直连，绕过全局代理（off/
 SimpleLLMAPI [serve] [--config <path>] [--port <n>] [--log-level trace|debug|info|warn|error]
 SimpleLLMAPI doctor
 SimpleLLMAPI import --from <freeapi.db> [--to <db>] [--dry-run]
-SimpleLLMAPI history [--days <n>] [--to <db>]
+SimpleLLMAPI history [--days <n>] [--to <db>] [--compact]
 SimpleLLMAPI --install-service [--config <path>] [--port <n>]
 SimpleLLMAPI --uninstall-service
 SimpleLLMAPI --version
@@ -332,14 +347,35 @@ SimpleLLMAPI-UI [--port <n>] [--token <token>] [--light] [--lang zh|en] [--no-au
 写入是**攒批**的：记录先进内存队列（上限 4096 条，超了丢最老的），1 秒定时器批量落一个事务，
 进程退出时再 flush 一次。不配 `state_db` 就完全不记，也不占内存。
 
+### 存储层 v2（永久保留 + 低占用）
+
+历史记录**不再按天数清理**，原始行永久保留；为兼顾体量与查询速度，库内同时维护预聚合：
+
+- **维度表**：`providers_dim` / `models_dim` / `sources_dim`，`history` 主表只存 `pid`/`mid`/`src` 整数 id，
+  单行更小、文本不重复；索引 `idx_history_ts(ts)` 与 `(src, src_id)` 唯一部分索引。
+- **按天聚合** `history_daily(day, pid, mid)`：请求/成功/输入输出 Token/首字延迟和与样本数 + 10 档 TTFB 直方图。
+  主键 `WITHOUT ROWID`，所以按天查全量、按服务商/模型统计以及 P50/P95 都只读这一张小表，长期保留。
+- **按小时聚合** `history_hourly(hour_ts, pid, mid)`：字段同按天表，只保留最近 **96 小时**，供 24 小时视图。
+- **写入即累加**：每条新记录在同一事务里 `INSERT` 主表并 `UPSERT` 天/小时聚合，读多写少也不卡；
+  WAL + `synchronous=NORMAL` + `journal_size_limit=8MB` + `cache_size=4MB` 控制内存与临时文件。
+- **自动迁移**：打开旧版 schema（`PRAGMA user_version < 1`，带文本列的历史表）时一次性迁到 v2：
+  建维度表、重写主表、回填按天/小时聚合，最后 `VACUUM` 回收旧表空间（大库迁移期间勿中断）。
+- **查询**：`days=0`/`range=all` 查全部天；`range=24h` 查小时表；其余查天表；`/api/history/records` 才按需扫描主表分页。
+- **版本号**：`history_meta.rev` 每次写入/导入/迁移自增，`/api/stats` 以 `history_rev` 暴露，界面据此决定是否重拉历史。
+- **回收空间**：`SimpleLLMAPI history --to <db> --compact` 执行 `wal_checkpoint(TRUNCATE)` + `VACUUM`。
+
 ```bash
 # 从原版 FreeLLMAPI 的库搬调用记录（源库只读打开，不动原数据）
 SimpleLLMAPI import --from ~/freellmapi/server/data/freeapi.db --dry-run   # 先看会导多少
 SimpleLLMAPI import --from ~/freellmapi/server/data/freeapi.db
 
-# 看统计（不启服务也能查）
+# 看统计（不启服务也能查；--days 0 = 全部，--compact 顺便压缩数据库）
 SimpleLLMAPI history --days 30
+SimpleLLMAPI history --days 0 --compact
 ```
+
+导出的 CSV 默认写到 `%APPDATA%\SimpleLLMAPI\history-export.csv`（Linux 为配置目录），含顶部汇总注释行，
+24 小时视图输出逐小时 8 列，其余输出逐日 8 列，后附服务商与模型各 10 列（含输入/输出、平均/P50/P95）。
 
 - 目标库默认取配置里的 `server.state_db`，也可 `--to` 指定；没有配置时 `--to` 必填。
 - 导入靠 `(source, src_id)` 唯一索引去重，**重复跑不会翻倍**，可以放心定期增量导。
