@@ -60,8 +60,8 @@ void print_usage() {
         "  SimpleLLMAPI doctor [选项]     检查配置并退出\n"
         "  SimpleLLMAPI import --from <src.db> [--to <db>] [--dry-run]\n"
         "                        把 FreeLLMAPI 的调用记录搬进本程序的库\n"
-        "  SimpleLLMAPI history [--days <n>] [--to <db>]\n"
-        "                        打印调用历史的聚合统计\n"
+        "  SimpleLLMAPI history [--days <n>] [--to <db>] [--compact]\n"
+        "                        打印调用历史的聚合统计（--days 0 = 全部）\n"
         "  SimpleLLMAPI --install-service [选项]    生成开机自启的服务定义\n"
         "  SimpleLLMAPI --uninstall-service         删除服务定义\n"
         "  SimpleLLMAPI --version         显示版本\n"
@@ -217,6 +217,7 @@ int main(int argc, char** argv) {
     int         days        = 30;
     int         port        = 0;
     bool        dry_run     = false;
+    bool        compact_db  = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -259,6 +260,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--dry-run") {
             dry_run = true;
+            continue;
+        }
+        if (arg == "--compact") {
+            compact_db = true;
             continue;
         }
         if (arg == "--install-service") {
@@ -372,44 +377,82 @@ int main(int argc, char** argv) {
                 fmt::print(stderr,  "打不开库 {:s}：{:s}\n", dst.c_str(), open_err.c_str());
                 return 1;
             }
-            std::vector<slapi::HistoryDay>   daily;
-            std::vector<slapi::HistoryGroup> providers, models;
-            long long total = 0, ok = 0, fail = 0, tokens = 0;
+            if (compact_db) {
+                std::string cerr;
+                if (!store.compact(cerr)) {
+                    fmt::print(stderr,  "整理失败：{:s}\n", cerr.c_str());
+                    return 1;
+                }
+                fmt::print("已整理库文件（VACUUM）\n");
+            }
+            if (days < 0) days = 0;
+            if (days > 36500) days = 36500;
+            slapi::HistorySummary sum;
             std::string qerr;
-            if (!store.history_summary(days, daily, providers, models, total, ok, fail, tokens,
-                                       qerr)) {
+            if (!store.history_query(days, sum, qerr)) {
                 fmt::print(stderr,  "读取失败：{:s}\n", qerr.c_str());
                 return 1;
             }
-            fmt::print("库：{:s}（最近 {:d} 天）\n", dst.c_str(), days);
-            fmt::print("请求 {:d}，成功 {:d}，失败 {:d}，tokens {:d}\n\n", total, ok, fail,
-                        tokens);
-            if (!providers.empty()) {
-                fmt::print("{:<20s} {:10s} {:10s} {:10s} {:12s} {:10s}\n", "provider", "请求", "成功", "失败",
-                            "tokens", "首字(ms)");
-                for (const auto& g : providers) {
-                    fmt::print("{:<20s} {:10d} {:10d} {:10d} {:12d} {:10.0f}\n", g.name.c_str(),
-                                g.requests, g.ok, g.fail, g.tokens, g.avg_ttfb_ms);
+            const char* range_desc = days == 0 ? "全部" : (days == 1 ? "最近 24 小时" : "最近若干天");
+            if (days >= 2) {
+                fmt::print("库：{:s}（最近 {:d} 天）\n", dst.c_str(), days);
+            } else {
+                fmt::print("库：{:s}（{:s}）\n", dst.c_str(), range_desc);
+            }
+            fmt::print("请求 {:d}，成功 {:d}，失败 {:d}，tokens {:d}（输入 {:d} / 输出 {:d}）\n",
+                        sum.requests, sum.ok, sum.fail, sum.tokens, sum.prompt_tokens,
+                        sum.completion_tokens);
+            fmt::print("首字延迟：平均 {:.0f} ms，P50 {:.0f} ms，P95 {:.0f} ms；活跃服务商 {:d}，活跃模型 {:d}\n\n",
+                        sum.avg_ttfb_ms, sum.p50_ttfb_ms, sum.p95_ttfb_ms, sum.active_providers,
+                        sum.active_models);
+            if (!sum.providers.empty()) {
+                fmt::print("{:<20s} {:10s} {:10s} {:10s} {:12s} {:10s} {:10s} {:10s}\n",
+                            "provider", "请求", "成功", "失败", "tokens", "首字(ms)", "P50(ms)", "P95(ms)");
+                for (const auto& g : sum.providers) {
+                    fmt::print("{:<20s} {:10d} {:10d} {:10d} {:12d} {:10.0f} {:10.0f} {:10.0f}\n",
+                                g.name.c_str(), g.requests, g.ok, g.fail, g.tokens,
+                                g.avg_ttfb_ms, g.p50_ttfb_ms, g.p95_ttfb_ms);
                 }
                 fmt::print("\n");
             }
-            if (!models.empty()) {
-                fmt::print("{:<32s} {:10s} {:10s} {:10s} {:12s} {:10s}\n", "model", "请求", "成功", "失败",
-                            "tokens", "首字(ms)");
-                for (const auto& g : models) {
-                    fmt::print("{:<32s} {:10d} {:10d} {:10d} {:12d} {:10.0f}\n", g.name.c_str(),
-                                g.requests, g.ok, g.fail, g.tokens, g.avg_ttfb_ms);
+            if (!sum.models.empty()) {
+                fmt::print("{:<32s} {:10s} {:10s} {:10s} {:12s} {:10s} {:10s} {:10s}\n",
+                            "model", "请求", "成功", "失败", "tokens", "首字(ms)", "P50(ms)", "P95(ms)");
+                for (const auto& g : sum.models) {
+                    fmt::print("{:<32s} {:10d} {:10d} {:10d} {:12d} {:10.0f} {:10.0f} {:10.0f}\n",
+                                g.name.c_str(), g.requests, g.ok, g.fail, g.tokens,
+                                g.avg_ttfb_ms, g.p50_ttfb_ms, g.p95_ttfb_ms);
                 }
                 fmt::print("\n");
             }
-            if (daily.empty()) {
+            if (days == 1) {
+                if (sum.hours.empty()) {
+                    fmt::print("（这段时间没有记录）\n");
+                } else {
+                    fmt::print("{:<20s} {:10s} {:10s} {:10s} {:12s}\n", "小时", "请求", "成功", "失败",
+                                "tokens");
+                    char label[32] = {0};
+                    for (const auto& h : sum.hours) {
+                        std::tm tm{};
+                        const std::time_t t = static_cast<std::time_t>(h.hour_ts);
+#ifdef _WIN32
+                        localtime_s(&tm, &t);
+#else
+                        localtime_r(&t, &tm);
+#endif
+                        std::strftime(label, sizeof(label), "%m-%d %H:00", &tm);
+                        fmt::print("{:<20s} {:10d} {:10d} {:10d} {:12d}\n", label, h.requests, h.ok,
+                                    h.fail, h.tokens);
+                    }
+                }
+            } else if (sum.days.empty()) {
                 fmt::print("（这段时间没有记录）\n");
             } else {
                 fmt::print("{:<12s} {:10s} {:10s} {:10s} {:12s}\n", "日期", "请求", "成功", "失败",
                             "tokens");
-                for (const auto& d : daily) {
+                for (const auto& d : sum.days) {
                     fmt::print("{:<12s} {:10d} {:10d} {:10d} {:12d}\n", d.date.c_str(),
-                                d.requests, d.ok, d.requests - d.ok, d.tokens);
+                                d.requests, d.ok, d.fail, d.tokens);
                 }
             }
         }

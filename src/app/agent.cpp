@@ -72,6 +72,117 @@ bool token_equal(std::string_view a, std::string_view b) {
     return diff == 0;
 }
 
+/// 极简 query 参数提取：只按 & 和 = 切，不做表单解码。
+std::string_view query_param(std::string_view query, std::string_view key) {
+    std::size_t pos = 0;
+    while (pos <= query.size()) {
+        std::size_t amp = query.find('&', pos);
+        if (amp == std::string_view::npos) amp = query.size();
+        const std::string_view part = query.substr(pos, amp - pos);
+        const std::size_t eq        = part.find('=');
+        const std::string_view k    = eq == std::string_view::npos ? part : part.substr(0, eq);
+        if (k == key) {
+            return eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1);
+        }
+        if (amp == query.size()) break;
+        pos = amp + 1;
+    }
+    return {};
+}
+
+std::string url_decode(std::string_view s) {
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '+') {
+            out.push_back(' ');
+        } else if (c == '%' && i + 2 < s.size()) {
+            const int hi = hex(s[i + 1]);
+            const int lo = hex(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+            } else {
+                out.push_back(c);
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+long long parse_int64(std::string_view s, long long def) {
+    if (s.empty()) return def;
+    long long v = 0;
+    std::size_t i = 0;
+    bool neg = false;
+    if (s[0] == '-') {
+        neg = true;
+        i = 1;
+    }
+    bool has = false;
+    for (; i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])); ++i) {
+        v = v * 10 + (s[i] - '0');
+        has = true;
+        if (v > 1000000000000LL) break;
+    }
+    if (!has) return def;
+    return neg ? -v : v;
+}
+
+/// 把 ?range=24h|7d|30d|90d|365d|all 或 ?days=N 解析成内部窗口。
+/// 返回：0 = 全部，1 = 24 小时，>=2 = 最近 N 个自然日。
+int parse_history_days(const HttpRequest& request) {
+    const std::string_view q     = request.query();
+    const std::string_view range = query_param(q, "range");
+    if (!range.empty()) {
+        if (range == "all") return 0;
+        if (range == "24h" || range == "1d") return 1;
+        long long n    = 0;
+        bool digits    = false;
+        std::size_t i  = 0;
+        for (; i < range.size() && std::isdigit(static_cast<unsigned char>(range[i])); ++i) {
+            n = n * 10 + (range[i] - '0');
+            digits = true;
+            if (n > 36500) break;
+        }
+        if (digits) {
+            if (i < range.size() && range[i] == 'd') {
+                if (n <= 0) return 0;
+                if (n > 36500) n = 36500;
+                return static_cast<int>(n);
+            }
+            if (i < range.size() && range[i] == 'h') {
+                if (n <= 24) return 1;
+                const long long d = (n + 23) / 24;
+                return static_cast<int>(d > 36500 ? 36500 : d);
+            }
+        }
+    }
+    const std::string_view days_v = query_param(q, "days");
+    if (!days_v.empty()) {
+        long long v = parse_int64(days_v, 30);
+        if (v <= 0) return 0;
+        if (v > 36500) v = 36500;
+        return static_cast<int>(v);
+    }
+    return 30;
+}
+
+std::string range_label(int days) {
+    if (days == 0) return "all";
+    if (days == 1) return "24h";
+    return std::to_string(days) + "d";
+}
+
 /// 值得换下一家重试的状态；其余 4xx 是客户端问题，换谁都没用。
 bool retryable_status(int status) {
     if (status == 0) return true;
@@ -999,6 +1110,14 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
         handle_history(request, std::move(response));
         return;
     }
+    if (path == "/api/history/records") {
+        if (request.method != "GET") {
+            response->send_json(405, bad_request("只支持 GET"));
+            return;
+        }
+        handle_history_records(request, std::move(response));
+        return;
+    }
     if (path == "/v1/models") {
         if (request.method != "GET") {
             response->send_json(405, bad_request("只支持 GET"));
@@ -1019,7 +1138,7 @@ void Agent::handle(const HttpRequest& request, std::shared_ptr<Response> respons
         response->send_json(
             200,
             fmt::format(
-                R"({{"name":"SimpleLLMAPI","version":"{}","endpoints":["/v1/models","/v1/chat/completions","/api/stats","/api/history","/healthz"]}})",
+                R"({{"name":"SimpleLLMAPI","version":"{}","endpoints":["/v1/models","/v1/chat/completions","/api/stats","/api/history","/api/history/records","/healthz"]}})",
                 SIMPLELLMAPI_VERSION));
         return;
     }
@@ -1105,35 +1224,16 @@ void Agent::handle_chat(const HttpRequest& request, std::shared_ptr<Response> re
 }
 
 void Agent::handle_history(const HttpRequest& request, std::shared_ptr<Response> response) {
-    int days = 30;
-    {
-        // 只认 ?days=N，够用，不做通用 query 解析。
-        const std::string_view q = request.query();
-        const std::size_t at = q.find("days=");
-        if (at != std::string_view::npos) {
-            int v = 0;
-            bool has = false;
-            for (std::size_t i = at + 5; i < q.size() && std::isdigit(static_cast<unsigned char>(q[i])); ++i) {
-                v = v * 10 + (q[i] - '0');
-                has = true;
-            }
-            if (has) days = v;
-        }
-    }
-    if (days < 1) days = 1;
-    if (days > 365) days = 365;
-
-    std::vector<HistoryDay>   daily;
-    std::vector<HistoryGroup> providers;
-    std::vector<HistoryGroup> models;
-    long long total = 0, ok = 0, fail = 0, tokens = 0;
-    std::string err;
-
     if (!store_.enabled()) {
         response->send_json(503, proxy_error("状态库未启用，没有调用历史可查"));
         return;
     }
-    if (!store_.history_summary(days, daily, providers, models, total, ok, fail, tokens, err)) {
+    const int days         = parse_history_days(request);
+    const std::string label = range_label(days);
+
+    HistorySummary s;
+    std::string err;
+    if (!store_.history_query(days, s, err)) {
         response->send_json(500, proxy_error(fmt::format("读调用历史失败：{}", err)));
         return;
     }
@@ -1142,66 +1242,183 @@ void Agent::handle_history(const HttpRequest& request, std::shared_ptr<Response>
 
     if (tsv) {
         std::string out;
-        out.reserve(256 + daily.size() * 48 + (providers.size() + models.size()) * 48);
+        out.reserve(512 + (s.hours.size() + s.days.size() + s.providers.size() + s.models.size()) * 96);
+
+        out += "#meta\n";
+        out += fmt::format("range\t{}\ndays\t{}\nrev\t{}\nfrom_ts\t{}\nto_ts\t{}\n", label, days,
+                           s.rev, s.from_ts, s.to_ts);
 
         out += "#total\n";
-        out += fmt::format("days\t{}\nrequests\t{}\nok\t{}\nfail\t{}\ntokens\t{}\n", days, total, ok,
-                           fail, tokens);
+        out += fmt::format(
+            "requests\t{}\nok\t{}\nfail\t{}\nprompt_tokens\t{}\ncompletion_tokens\t{}\n"
+            "tokens\t{}\navg_ttfb_ms\t{:.1f}\np50_ttfb_ms\t{:.1f}\np95_ttfb_ms\t{:.1f}\n"
+            "active_providers\t{}\nactive_models\t{}\n",
+            s.requests, s.ok, s.fail, s.prompt_tokens, s.completion_tokens, s.tokens,
+            s.avg_ttfb_ms, s.p50_ttfb_ms, s.p95_ttfb_ms, s.active_providers, s.active_models);
+
+        out += "#hourly\n";
+        out += "hour_ts\trequests\tok\tfail\tprompt_tokens\tcompletion_tokens\ttokens\tavg_ttfb_ms\n";
+        for (const HistoryHour& h : s.hours) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1f}\n", h.hour_ts, h.requests, h.ok,
+                               h.fail, h.prompt_tokens, h.completion_tokens, h.tokens,
+                               h.avg_ttfb_ms);
+        }
 
         out += "#daily\n";
-        out += "date\trequests\tok\tfail\ttokens\n";
-        for (const HistoryDay& d : daily) {
-            out += fmt::format("{}\t{}\t{}\t{}\t{}\n", d.date, d.requests, d.ok,
-                               d.requests - d.ok, d.tokens);
+        out += "date\trequests\tok\tfail\tprompt_tokens\tcompletion_tokens\ttokens\tavg_ttfb_ms\n";
+        for (const HistoryDay& d : s.days) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1f}\n", d.date, d.requests, d.ok,
+                               d.fail, d.prompt_tokens, d.completion_tokens, d.tokens,
+                               d.avg_ttfb_ms);
         }
 
         out += "#providers\n";
-        out += "provider\trequests\tok\tfail\ttokens\tavg_ttfb_ms\n";
-        for (const HistoryGroup& g : providers) {
-            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{:.0f}\n", g.name, g.requests, g.ok, g.fail,
-                               g.tokens, g.avg_ttfb_ms);
+        out += "provider\trequests\tok\tfail\tprompt_tokens\tcompletion_tokens\ttokens\t"
+               "avg_ttfb_ms\tp50_ttfb_ms\tp95_ttfb_ms\n";
+        for (const HistoryGroup& g : s.providers) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1f}\t{:.1f}\t{:.1f}\n", g.name,
+                               g.requests, g.ok, g.fail, g.prompt_tokens, g.completion_tokens,
+                               g.tokens, g.avg_ttfb_ms, g.p50_ttfb_ms, g.p95_ttfb_ms);
         }
 
         out += "#models\n";
-        out += "model\trequests\tok\tfail\ttokens\tavg_ttfb_ms\n";
-        for (const HistoryGroup& g : models) {
-            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{:.0f}\n", g.name, g.requests, g.ok, g.fail,
-                               g.tokens, g.avg_ttfb_ms);
+        out += "model\trequests\tok\tfail\tprompt_tokens\tcompletion_tokens\ttokens\t"
+               "avg_ttfb_ms\tp50_ttfb_ms\tp95_ttfb_ms\n";
+        for (const HistoryGroup& g : s.models) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1f}\t{:.1f}\t{:.1f}\n", g.name,
+                               g.requests, g.ok, g.fail, g.prompt_tokens, g.completion_tokens,
+                               g.tokens, g.avg_ttfb_ms, g.p50_ttfb_ms, g.p95_ttfb_ms);
         }
 
-        response->send_json(200, out);
+        out += "#latency\n";
+        out += "lo_ms\thi_ms\tcount\n";
+        for (int i = 0; i < kTtfbBuckets; ++i) {
+            const int hi = i + 1 < kTtfbBuckets ? ttfb_bucket_upper(i) : 0;
+            out += fmt::format("{}\t{}\t{}\n", ttfb_bucket_lower(i), hi, s.ttfb_hist[i]);
+        }
+
+        response->send_raw(200, "text/tab-separated-values; charset=utf-8", std::move(out));
         return;
     }
 
-    std::string json = fmt::format(
-        R"({{"days":{},"total":{{"requests":{},"ok":{},"fail":{},"tokens":{}}},"daily":[)",
-        days, total, ok, fail, tokens);
-    for (std::size_t i = 0; i < daily.size(); ++i) {
-        const HistoryDay& d = daily[i];
+    std::string json;
+    json.reserve(1024 + (s.hours.size() + s.days.size() + s.providers.size() + s.models.size()) * 160);
+    json += fmt::format(
+        R"({{"range":"{}","days":{},"rev":{},"from_ts":{},"to_ts":{},"total":{{"requests":{},"ok":{},"fail":{},"prompt_tokens":{},"completion_tokens":{},"tokens":{},"avg_ttfb_ms":{:.1f},"p50_ttfb_ms":{:.1f},"p95_ttfb_ms":{:.1f},"active_providers":{},"active_models":{}}},"hourly":[)",
+        label, days, s.rev, s.from_ts, s.to_ts, s.requests, s.ok, s.fail, s.prompt_tokens,
+        s.completion_tokens, s.tokens, s.avg_ttfb_ms, s.p50_ttfb_ms, s.p95_ttfb_ms,
+        s.active_providers, s.active_models);
+    for (std::size_t i = 0; i < s.hours.size(); ++i) {
+        const HistoryHour& h = s.hours[i];
         if (i) json += ",";
         json += fmt::format(
-            R"({{"date":"{}","requests":{},"ok":{},"fail":{},"tokens":{}}})", json_escape(d.date),
-            d.requests, d.ok, d.requests - d.ok, d.tokens);
+            R"({{"hour":{},"requests":{},"ok":{},"fail":{},"prompt_tokens":{},"completion_tokens":{},"tokens":{},"avg_ttfb_ms":{:.1f}}})",
+            h.hour_ts, h.requests, h.ok, h.fail, h.prompt_tokens, h.completion_tokens, h.tokens,
+            h.avg_ttfb_ms);
     }
-    json += R"(],"providers":[)";
-    for (std::size_t i = 0; i < providers.size(); ++i) {
-        const HistoryGroup& g = providers[i];
+    json += R"(],"daily":[)";
+    for (std::size_t i = 0; i < s.days.size(); ++i) {
+        const HistoryDay& d = s.days[i];
         if (i) json += ",";
         json += fmt::format(
-            R"({{"name":"{}","requests":{},"ok":{},"fail":{},"tokens":{},"avg_ttfb_ms":{:.0f}}})",
-            json_escape(g.name), g.requests, g.ok, g.fail, g.tokens, g.avg_ttfb_ms);
+            R"({{"date":"{}","requests":{},"ok":{},"fail":{},"prompt_tokens":{},"completion_tokens":{},"tokens":{},"avg_ttfb_ms":{:.1f}}})",
+            json_escape(d.date), d.requests, d.ok, d.fail, d.prompt_tokens, d.completion_tokens,
+            d.tokens, d.avg_ttfb_ms);
+    }
+    auto append_group = [&](const HistoryGroup& g) {
+        json += fmt::format(
+            R"({{"name":"{}","requests":{},"ok":{},"fail":{},"prompt_tokens":{},"completion_tokens":{},"tokens":{},"avg_ttfb_ms":{:.1f},"p50_ttfb_ms":{:.1f},"p95_ttfb_ms":{:.1f}}})",
+            json_escape(g.name), g.requests, g.ok, g.fail, g.prompt_tokens, g.completion_tokens,
+            g.tokens, g.avg_ttfb_ms, g.p50_ttfb_ms, g.p95_ttfb_ms);
+    };
+    json += R"(],"providers":[)";
+    for (std::size_t i = 0; i < s.providers.size(); ++i) {
+        if (i) json += ",";
+        append_group(s.providers[i]);
     }
     json += R"(],"models":[)";
-    for (std::size_t i = 0; i < models.size(); ++i) {
-        const HistoryGroup& g = models[i];
+    for (std::size_t i = 0; i < s.models.size(); ++i) {
         if (i) json += ",";
-        json += fmt::format(
-            R"({{"name":"{}","requests":{},"ok":{},"fail":{},"tokens":{},"avg_ttfb_ms":{:.0f}}})",
-            json_escape(g.name), g.requests, g.ok, g.fail, g.tokens, g.avg_ttfb_ms);
+        append_group(s.models[i]);
+    }
+    json += R"(],"latency":[)";
+    for (int i = 0; i < kTtfbBuckets; ++i) {
+        if (i) json += ",";
+        const int hi = i + 1 < kTtfbBuckets ? ttfb_bucket_upper(i) : 0;
+        json += fmt::format(R"({{"lo_ms":{},"hi_ms":{},"count":{}}})", ttfb_bucket_lower(i), hi,
+                            s.ttfb_hist[i]);
     }
     json += "]}";
 
-    response->send_json(200, json);
+    response->send_json(200, std::move(json));
+}
+
+void Agent::handle_history_records(const HttpRequest& request,
+                                   std::shared_ptr<Response> response) {
+    const std::string_view q = request.query();
+
+    HistoryRecordQuery query;
+    query.from_ts  = parse_int64(query_param(q, "from"), 0);
+    query.to_ts    = parse_int64(query_param(q, "to"), 0);
+    query.provider = url_decode(query_param(q, "provider"));
+    query.model    = url_decode(query_param(q, "model"));
+    const std::string_view okv = query_param(q, "ok");
+    if (okv == "1" || okv == "true") {
+        query.ok_filter = 1;
+    } else if (okv == "0" || okv == "false") {
+        query.ok_filter = 0;
+    }
+    query.limit  = static_cast<int>(parse_int64(query_param(q, "limit"), 100));
+    query.offset = static_cast<int>(parse_int64(query_param(q, "offset"), 0));
+    if (query.limit < 1) query.limit = 1;
+    if (query.limit > 500) query.limit = 500;
+    if (query.offset < 0) query.offset = 0;
+
+    if (!store_.enabled()) {
+        response->send_json(503, proxy_error("状态库未启用，没有调用历史可查"));
+        return;
+    }
+    HistoryRecordPage page;
+    std::string err;
+    if (!store_.history_records(query, page, err)) {
+        response->send_json(500, proxy_error(fmt::format("读调用记录失败：{}", err)));
+        return;
+    }
+
+    const bool tsv = q.find("format=tsv") != std::string_view::npos;
+    if (tsv) {
+        std::string out;
+        out.reserve(256 + page.rows.size() * 96);
+        out += "#meta\n";
+        out += fmt::format("total\t{}\nlimit\t{}\noffset\t{}\n", page.total, query.limit,
+                           query.offset);
+        out += "#records\n";
+        out += "ts\tprovider\tmodel\tstatus\tok\tttfb_ms\tprompt_tokens\tcompletion_tokens\t"
+               "source\n";
+        for (const HistoryRecord& r : page.rows) {
+            out += fmt::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.ts, r.provider,
+                               r.model, r.status, r.ok ? 1 : 0, r.ttfb_ms, r.prompt_tokens,
+                               r.completion_tokens, r.source);
+        }
+        response->send_raw(200, "text/tab-separated-values; charset=utf-8", std::move(out));
+        return;
+    }
+
+    std::string json;
+    json.reserve(256 + page.rows.size() * 192);
+    json += fmt::format(R"({{"total":{},"limit":{},"offset":{},"records":[)", page.total,
+                        query.limit, query.offset);
+    for (std::size_t i = 0; i < page.rows.size(); ++i) {
+        const HistoryRecord& r = page.rows[i];
+        if (i) json += ",";
+        json += fmt::format(
+            R"({{"ts":{},"provider":"{}","model":"{}","status":{},"ok":{},"ttfb_ms":{},"prompt_tokens":{},"completion_tokens":{},"source":"{}"}})",
+            r.ts, json_escape(r.provider), json_escape(r.model), r.status,
+            r.ok ? "true" : "false", r.ttfb_ms, r.prompt_tokens, r.completion_tokens,
+            json_escape(r.source));
+    }
+    json += "]}";
+    response->send_json(200, std::move(json));
 }
 
 void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> response) {
@@ -1222,6 +1439,7 @@ void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> r
         out += fmt::format("version\t{}\n", SIMPLELLMAPI_VERSION);
         out += fmt::format("uptime_s\t{}\n", metrics_.uptime_seconds());
         out += fmt::format("port\t{}\n", rt->config->server.port);
+        out += fmt::format("history_rev\t{}\n", store_.enabled() ? store_.history_rev() : 0);
         out += fmt::format("requests\t{}\n", metrics_.requests());
         out += fmt::format("ok\t{}\n", metrics_.ok());
         out += fmt::format("fail\t{}\n", metrics_.fail());
@@ -1263,8 +1481,9 @@ void Agent::handle_stats(const HttpRequest& request, std::shared_ptr<Response> r
 
     std::string json;
     json.reserve(768 + providers.size() * 160);
-    json += fmt::format(R"({{"version":"{}","uptime_s":{},"port":{},)", SIMPLELLMAPI_VERSION,
-                        metrics_.uptime_seconds(), rt->config->server.port);
+    json += fmt::format(R"({{"version":"{}","uptime_s":{},"port":{},"history_rev":{},)",
+                        SIMPLELLMAPI_VERSION, metrics_.uptime_seconds(), rt->config->server.port,
+                        store_.enabled() ? store_.history_rev() : 0);
     json += fmt::format(R"("totals":{{"requests":{},"ok":{},"fail":{},"tokens":{}}},)", metrics_.requests(),
                         metrics_.ok(), metrics_.fail(), metrics_.tokens_total());
 

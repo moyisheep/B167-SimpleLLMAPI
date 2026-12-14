@@ -52,6 +52,7 @@ private:
     void handle_models(std::shared_ptr<Response> response);
     void handle_stats(const HttpRequest& request, std::shared_ptr<Response> response);
     void handle_history(const HttpRequest& request, std::shared_ptr<Response> response);
+    void handle_history_records(const HttpRequest& request, std::shared_ptr<Response> response);
     void handle_chat(const HttpRequest& request, std::shared_ptr<Response> response);
 
     void schedule_flush();
