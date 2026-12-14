@@ -22,6 +22,7 @@
 | M4 | 开机自启/服务定义：Linux systemd user unit 完成，Windows 计划任务提示 | 部分完成 |
 | M4.5 | 上游 HTTP/SOCKS 代理，可按 provider 覆盖或绕过 | 完成 |
 | M4.7 | 调用历史落库 + 原版 FreeLLMAPI 数据导入 + 历史聚合接口 | 完成 |
+| M4.8 | 打开就能用：核心首次运行自动生成默认配置；界面自动拉起核心、设置持久化、上游详情弹窗 | 完成（Windows 实测） |
 | M4 | 托盘图标、Windows SCM 服务 | 待做（需要 Windows 侧编译验证） |
 
 ## 两个可执行文件
@@ -41,6 +42,9 @@
 - Linux：`~/.config/simplellmapi/simplellmapi.toml`
 
 或者直接放在 exe 同目录，或用 `--config` 指定。
+
+**懒得手写也行**：配置文件不存在时，`serve` 会自动生成一份带中文注释的骨架
+（`[server]` + 注释掉的 `[[provider]]` 示例），生成后照常启动；把密钥填进去就能转发。
 
 ```toml
 [server]
@@ -263,12 +267,22 @@ proxy = "off"                         # 这家直连，绕过全局代理（off/
 
 - 顶部统计卡：请求总数、成功率、Token 用量、冷却中的上游、可用模型数
 - 〔实时〕页签：
-  - 左侧 provider 表：状态（正常 / 冷却 Ns / 停用 N 个密钥）、成功失败数、延迟、rpm/rpd/tpm 已用；双击上游名可复制 base_url
+  - 左侧 provider 表：状态（正常 / 冷却 Ns / 停用 N 个密钥）、成功失败数、延迟、rpm/rpd/tpm 已用；**单击上游名**弹出详情（地址、模型/密钥数、成功失败与延迟、配额、冷却/停用，可复制地址），**双击上游名**复制 base_url
   - 左下模型实时指标：每个模型的调用数、错误数、平均首字延迟
   - 右侧最近请求：时间、上游、模型、HTTP 状态、首字延迟
 - 〔历史〕页签：近 7 天的总量，按天 / 按上游 / 按模型三张表（请求、成功、失败、token、平均首字延迟）
 - 底部延迟柱状图：绿色成功、红色失败，按峰值归一化
 - 顶部可一键复制 `http://127.0.0.1:8787/v1`
+- 顶部告警条：冷却中 / 有密钥被停用 / 全部失败的上游数量
+
+### 打开就能用
+
+- **界面自动拉核心**：启动后 2 秒还连不上核心，就自动拉起 exe 同目录的 `SimpleLLMAPI.exe`
+  （无黑框窗口，标准输出转到 `%APPDATA%\SimpleLLMAPI\core.log`）；界面退出时把自己拉起的核心一并收掉。
+  不想自动拉起加 `--no-autostart`。
+- **设置持久化**：端口、token、亮/暗主题、窗口尺寸存在 `%APPDATA%\SimpleLLMAPI\ui.ini`，
+  下次启动自动恢复；窗口默认居中并记住上次尺寸。
+- **核心零配置**：配置文件不存在时自动生成带注释的默认配置。
 
 取数在独立线程里做：700ms 一次 HTTP（libcurl），同时取 `/api/stats` 与 `/api/history`，
 拿到结果后加锁换掉快照；界面线程只读快照，不碰网络 IO。核心没启动时只显示"核心未连接"，
@@ -288,7 +302,7 @@ SimpleLLMAPI --install-service [--config <path>] [--port <n>]
 SimpleLLMAPI --uninstall-service
 SimpleLLMAPI --version
 
-SimpleLLMAPI-UI [--port <n>] [--token <token>]
+SimpleLLMAPI-UI [--port <n>] [--token <token>] [--light] [--no-autostart]
 ```
 
 ## 调用历史与数据迁移

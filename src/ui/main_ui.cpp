@@ -16,8 +16,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -33,6 +36,140 @@ namespace {
 // UI 全局状态：主题切换、SDL 窗口句柄。
 bool        g_light_theme = false;
 SDL_Window* g_window       = nullptr;
+
+// 用户设置（端口、token、主题、窗口尺寸），启动时读、退出时写。
+struct UiSettings {
+    int         port   = 8787;
+    std::string token;
+    bool        light  = false;
+    int         width  = 1200;
+    int         height = 780;
+};
+UiSettings  g_settings;
+bool        g_autostart     = true;   // 核心没起时自动拉起同目录的核心
+bool        g_autostart_done = false;
+int         g_selected_prov  = -1;     // 详情弹窗选中的上游下标
+bool        g_detail_open    = false; // 详情弹窗是否待打开（只做上升沿，避免每帧重开）
+#ifdef _WIN32
+void*       g_core_process   = nullptr; // 由界面拉起的核心进程句柄
+#endif
+
+/// 设置文件位置：优先 %APPDATA%\SimpleLLMAPI\ui.ini，装到 Program Files 也能写。
+std::string SettingsPath() {
+    const char* appdata = std::getenv("APPDATA");
+    if (appdata && *appdata) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(appdata) / "SimpleLLMAPI";
+        std::filesystem::create_directories(dir, ec);
+        return (dir / "ui.ini").string();
+    }
+    const char* base = SDL_GetBasePath();
+    std::string dir = base ? base : "";
+    if (base) SDL_free(const_cast<char*>(base));
+    return dir + "ui.ini";
+}
+
+void LoadSettings() {
+    std::ifstream in(SettingsPath());
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq);
+        const std::string v = line.substr(eq + 1);
+        if (k == "port")        g_settings.port   = std::atoi(v.c_str());
+        else if (k == "token")  g_settings.token  = v;
+        else if (k == "light")  g_settings.light  = (v == "1");
+        else if (k == "width")  g_settings.width  = std::atoi(v.c_str());
+        else if (k == "height") g_settings.height = std::atoi(v.c_str());
+    }
+    if (g_settings.port <= 0 || g_settings.port > 65535) g_settings.port = 8787;
+    g_settings.width  = std::max(1000, g_settings.width);
+    g_settings.height = std::max(640, g_settings.height);
+}
+
+void SaveSettings() {
+    std::ofstream out(SettingsPath(), std::ios::trunc);
+    if (!out) return;
+    int w = g_settings.width, h = g_settings.height;
+    if (g_window) SDL_GetWindowSize(g_window, &w, &h);
+    out << "port=" << g_settings.port << "\n";
+    out << "token=" << g_settings.token << "\n";
+    out << "light=" << (g_light_theme ? 1 : 0) << "\n";
+    out << "width=" << w << "\n";
+    out << "height=" << h << "\n";
+}
+
+#ifdef _WIN32
+std::wstring ToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+/// 找同目录下的核心可执行文件。
+std::string FindCoreExe() {
+    const char* base = SDL_GetBasePath();
+    std::string dir = base ? base : "";
+    if (base) SDL_free(const_cast<char*>(base));
+    const std::string cand = dir + "SimpleLLMAPI.exe";
+    if (std::filesystem::exists(cand)) return cand;
+    return "";
+}
+
+/// 核心日志文件：%APPDATA%\SimpleLLMAPI\core.log（没有 APPDATA 就放 exe 同目录）。
+std::string CoreLogPath() {
+    const char* appdata = std::getenv("APPDATA");
+    if (appdata && *appdata) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(appdata) / "SimpleLLMAPI";
+        std::filesystem::create_directories(dir, ec);
+        return (dir / "core.log").string();
+    }
+    const char* base = SDL_GetBasePath();
+    std::string dir = base ? base : "";
+    if (base) SDL_free(const_cast<char*>(base));
+    return dir + "core.log";
+}
+
+/// 拉起核心（仅 Windows）。
+/// 用 CREATE_NO_WINDOW 免得弹一个黑框，标准输出/错误转到 core.log；
+/// 进程句柄存起来，界面退出时一并收掉。
+bool StartCore(const std::string& exe, int port, std::string& err) {
+    std::wstring cmd = L"\"" + ToWide(exe) + L"\" serve --port " + std::to_wstring(port);
+
+    // 日志句柄要可继承，才能传给子进程的 stdout/stderr。
+    SECURITY_ATTRIBUTES sa {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE log = CreateFileW(ToWide(CoreLogPath()).c_str(), FILE_APPEND_DATA,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    STARTUPINFOW        si {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput  = nullptr;
+    si.hStdOutput = log;
+    si.hStdError  = log;
+
+    PROCESS_INFORMATION pi {};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(L'\0');
+    const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE, flags, nullptr, nullptr, &si, &pi)) {
+        if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+        err = "CreateProcess 失败";
+        return false;
+    }
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);   // 子进程已拿到副本
+    CloseHandle(pi.hThread);
+    g_core_process = pi.hProcess;
+    return true;
+}
+#endif
 
 /// 亮色主题：窗口/表格/文本三层配色，够清楚又不刺眼。
 void ApplyLightTheme() {
@@ -281,6 +418,11 @@ void PollThread(int port, const std::string& token) {
     }
 
     curl_easy_cleanup(curl);
+}
+
+bool IsConnected() {
+    std::lock_guard<std::mutex> lock(g_snap_mu);
+    return g_snapshot.connected;
 }
 
 Snapshot GetSnapshot() {
@@ -561,6 +703,22 @@ void RenderUI(int port, ImFont* title_font, bool& running) {
         ImGui::TextColored(ImVec4(0.40f, 0.42f, 0.47f, 1.0f),
                            "Ctrl+C 复制 · 空格 暂停 · F5 刷新 · Ctrl+W 全屏 · Ctrl+Q 退出");
     }
+    // ── 告警条：冷却 / 停用 / 全失败的上游一眼可见 ──
+    {
+        int cooling = 0, disabled = 0, broken = 0;
+        for (const auto& p : snap.provs) {
+            if (p.cooldown > 0) ++cooling;
+            if (p.disabled > 0) ++disabled;
+            if (p.ok == 0 && p.fail > 0) ++broken;
+        }
+        if (cooling || disabled || broken) {
+            std::string msg;
+            if (cooling)   msg += std::to_string(cooling) + " 家上游冷却中";
+            if (disabled) { if (!msg.empty()) msg += " · "; msg += std::to_string(disabled) + " 家有密钥被停用"; }
+            if (broken)   { if (!msg.empty()) msg += " · "; msg += std::to_string(broken) + " 家全部失败"; }
+            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.35f, 1.0f), "⚠ %s", msg.c_str());
+        }
+    }
     ImGui::Separator();
     // ── 统计卡片 ──
     {
@@ -624,7 +782,8 @@ void RenderUI(int port, ImFont* title_font, bool& running) {
                     ImGui::TableSetupColumn("延迟",      ImGuiTableColumnFlags_WidthFixed,  65.0f);
                     ImGui::TableSetupColumn("配额 rpm/rpd/tpm", ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableHeadersRow();
-                    for (const auto& p : snap.provs) {
+                    for (size_t pi = 0; pi < snap.provs.size(); ++pi) {
+                        const auto& p = snap.provs[pi];
                         std::string state;
                         if (p.disabled > 0)  state = "停用 " + std::to_string(p.disabled) + " 个密钥";
                         else if (p.cooldown > 0) state = "冷却 " + std::to_string(p.cooldown) + "s";
@@ -647,6 +806,11 @@ void RenderUI(int port, ImFont* title_font, bool& running) {
                         }
                         ImGui::TextUnformatted(p.name.c_str());
                         if (ImGui::IsItemHovered()) ImGui::PopStyleColor();
+                        // 单击看详情，双击复制 base_url。
+                        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                            g_selected_prov = (int)pi;
+                            g_detail_open   = true;
+                        }
                         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
                             ImGui::IsItemHovered()) {
                             ImGui::SetClipboardText(p.base.c_str());
@@ -899,6 +1063,39 @@ void RenderUI(int port, ImFont* title_font, bool& running) {
         }
         ImGui::EndChild();
     }
+    // ── 上游详情弹窗 ──
+    if (g_detail_open) {
+        if (g_selected_prov < 0) {
+            g_detail_open = false;
+        } else if (g_selected_prov < (int)snap.provs.size()) {
+            // 只在点击的那一帧调用一次，弹窗才能正常关闭/ESC 退出。
+            ImGui::OpenPopup("上游详情");
+            g_detail_open = false;
+        }
+        // 上游列表还没拉到就先挂着，等数据到了再弹。
+    }
+    if (ImGui::BeginPopupModal("上游详情", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (g_selected_prov >= 0 && g_selected_prov < (int)snap.provs.size()) {
+            const ProvRow& p = snap.provs[g_selected_prov];
+            ImGui::TextUnformatted(p.name.c_str());
+            ImGui::Separator();
+            ImGui::Text("地址：%s", p.base.c_str());
+            ImGui::Text("模型 %d · 密钥 %d", p.models, p.keys);
+            ImGui::Text("成功 %d · 失败 %d · 延迟 %d ms", p.ok, p.fail, p.latency);
+            ImGui::Text("配额 rpm %d/%d · rpd %d/%d · tpm %d/%d",
+                        p.rpm_used, p.rpm_limit, p.rpd_used, p.rpd_limit,
+                        p.tpm_used, p.tpm_limit);
+            ImGui::Text("冷却 %d s · 停用密钥 %d", p.cooldown, p.disabled);
+            ImGui::Separator();
+            if (ImGui::Button("复制地址")) ImGui::SetClipboardText(p.base.c_str());
+            ImGui::SameLine();
+            if (ImGui::Button("关闭")) {
+                g_selected_prov = -1;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
     ImGui::End();
 }
 } // anonymous namespace
@@ -907,28 +1104,47 @@ void RenderUI(int port, ImFont* title_font, bool& running) {
 // 入口
 // ---------------------------------------------------------------------------
 int main(int argc, char* argv[]) {
-    int         port  = 8787;
-    std::string token;
+    LoadSettings();
+    g_light_theme = g_settings.light;
+
+    int         port  = g_settings.port;
+    std::string token = g_settings.token;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc)
+        if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--token") == 0 && i + 1 < argc)
+        } else if (std::strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
             token = argv[++i];
-        else if (std::strcmp(argv[i], "--light") == 0)
+        } else if (std::strcmp(argv[i], "--light") == 0) {
             g_light_theme = true;   // 启动就用亮色主题
+        } else if (std::strcmp(argv[i], "--no-autostart") == 0) {
+            g_autostart = false;    // 不自动拉起核心
+        }
     }
+    g_settings.port  = port;
+    g_settings.token = token;
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
 
+    // 窗口按上次的尺寸开，并居中在主显示器上。
+    SDL_Rect bounds {};
+    SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &bounds);
+    const int ww = g_settings.width;
+    const int hh = g_settings.height;
+    const int wx = bounds.x + (bounds.w - ww) / 2;
+    const int wy = bounds.y + (bounds.h - hh) / 2;
+
+    // SDL 3.2 的 SDL_CreateWindow 不再收 x/y，位置要单独设。
     SDL_Window* window = SDL_CreateWindow(
-        "SimpleLLMAPI 控制台", 1200, 780, SDL_WINDOW_RESIZABLE);
+        "SimpleLLMAPI 控制台", ww, hh, SDL_WINDOW_RESIZABLE);
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
         return 1;
     }
+    SDL_SetWindowPosition(window, wx, wy);
+    SDL_SetWindowMinimumSize(window, 1000, 640);
 
     g_window = window;
 
@@ -961,12 +1177,32 @@ int main(int argc, char* argv[]) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     std::thread poller(PollThread, port, token);
 
-    bool running = true;
+    bool   running  = true;
+    int    no_core_ticks = 0;   // 连续没连上核心的帧数
     SDL_Event evt;
     while (running) {
         while (SDL_PollEvent(&evt)) {
             if (evt.type == SDL_EVENT_QUIT) running = false;
             ImGui_ImplSDL3_ProcessEvent(&evt);
+        }
+
+        // 打开就能用：核心没连上时，等两秒还没起来就自动拉起同目录的核心。
+        if (g_autostart && !g_autostart_done && !IsConnected()) {
+            if (++no_core_ticks > 120) {
+                g_autostart_done = true;
+#ifdef _WIN32
+                const std::string exe = FindCoreExe();
+                if (!exe.empty()) {
+                    std::string err;
+                    if (StartCore(exe, port, err)) {
+                        no_core_ticks = 0;   // 起来可能要一会儿，再等一轮
+                        g_autostart_done = false;
+                    }
+                }
+#endif
+            }
+        } else if (IsConnected()) {
+            no_core_ticks = 0;
         }
 
         ImGui_ImplSDLRenderer3_NewFrame();
@@ -985,6 +1221,16 @@ int main(int argc, char* argv[]) {
     g_poll_stop.store(true);
     poller.join();
     curl_global_cleanup();
+
+    SaveSettings();
+#ifdef _WIN32
+    if (g_core_process) {
+        // 由界面拉起的核心，界面退出时一并收掉，避免留下孤儿进程。
+        TerminateProcess((HANDLE)g_core_process, 0);
+        CloseHandle((HANDLE)g_core_process);
+        g_core_process = nullptr;
+    }
+#endif
 
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();

@@ -64,6 +64,10 @@ std::filesystem::path default_config_path();
 /// 读取并校验配置。失败时 err 里带原因。
 bool load_config(const std::filesystem::path& path, AppConfig& out, std::string& err);
 
+/// 配置不存在时写一份带注释的默认配置（可用的最小骨架）。
+/// 已存在则不覆盖。成功返回 true。
+bool write_default_config(const std::filesystem::path& path, std::string& err);
+
 /// api_key 为空时，尝试用环境变量 SIMPLELLMAPI_<PROVIDER>_KEY 补上。
 void resolve_api_key_from_env(ProviderConfig& provider);
 

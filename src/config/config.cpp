@@ -5,6 +5,8 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <system_error>
 
 #include "common/log.h"
 
@@ -165,6 +167,95 @@ bool load_config(const std::filesystem::path& path, AppConfig& out, std::string&
             resolve_api_key_from_env(p);
             out.providers.push_back(std::move(p));
         }
+    }
+
+    return true;
+}
+
+bool write_default_config(const std::filesystem::path& path, std::string& err) {
+    std::error_code ec;
+
+    if (path.empty()) {
+        err = "配置路径为空";
+        return false;
+    }
+
+    // 已经存在就当成功，绝不覆盖用户已经填好的上游信息。
+    if (std::filesystem::exists(path, ec)) {
+        if (std::filesystem::is_directory(path, ec)) {
+            err = fmt::format("配置路径是一个目录：{}", path.string());
+            return false;
+        }
+        return true;
+    }
+
+    const std::filesystem::path parent = path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            err = fmt::format("创建配置目录失败：{}（{}）", parent.string(), ec.message());
+            return false;
+        }
+    }
+
+    // 建好目录再确认一次，免得正好跟别人抢同一个文件。
+    if (std::filesystem::exists(path, ec)) return true;
+
+    const std::string text =
+        R"CONFIG(# SimpleLLMAPI 默认配置（首次启动时自动生成）
+#
+# 这是一份骨架：服务能起来，但还没配任何上游，
+# 所以 /v1/models 是空的，转发请求会失败。
+# 取消下面 [[provider]] 的注释并填上密钥即可使用。
+#
+# 完整示例见 config/simplellmapi.example.toml。
+
+[server]
+# 只绑回环地址，Windows 不会弹防火墙。
+bind = "127.0.0.1"
+# 监听端口。
+port = 8787
+# 路由状态库（冷却、配额计数等）。留空 = 与本文件同目录；
+# 填 "off" 表示不持久化，只放内存。
+state_db = ""
+# 下游鉴权 token。留空 = 不校验（只绑回环时够用）；
+# 填了就要求除 /healthz 外的请求带 Authorization: Bearer <token> 或 x-api-key。
+api_token = ""
+
+# 模型目录自动发现：开着就定时 GET 每家上游的 /models，
+# 把没写进下面的模型并进来（只做并集，不会删掉手写的）。
+discover_models = false
+# 自动刷新间隔，秒，最小 30。
+discover_interval = 600
+
+# ---------------------------------------------------------------------------
+# 每个 [[provider]] 是一路上游，可以加多段，不用改代码。
+#
+# 取消注释并填上密钥即可使用：
+#   name     = 这家上游的名字，日志和 /v1/models 里用它区分
+#   base_url = 上游的 OpenAI 兼容地址
+#   models   = 这家提供的模型名列表
+#   api_keys = 密钥池，多个 key 会在同一家内部轮换；只写一个也可以用 api_key
+#
+# [[provider]]
+# name     = "my-provider"
+# base_url = "https://example.com/v1"
+# models   = ["some-model"]
+# api_keys = ["sk-在这里填你的密钥"]
+# priority = 1
+# weight   = 1.0
+)CONFIG";
+
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) {
+        err = fmt::format("打不开配置文件：{}", path.string());
+        return false;
+    }
+    file.write(text.data(), static_cast<std::streamsize>(text.size()));
+    file.close();
+    if (!file) {
+        err = fmt::format("写配置文件失败：{}", path.string());
+        return false;
     }
 
     return true;

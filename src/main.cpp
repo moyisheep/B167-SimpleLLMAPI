@@ -11,6 +11,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #ifdef _WIN32
@@ -299,6 +300,22 @@ int main(int argc, char** argv) {
     }
 
     const bool config_optional = (command == "import" || command == "history");
+
+    // serve 走「打开就能用」：配置文件不存在时先生成一份带注释的默认配置，
+    // 然后照常启动（此时还没有上游，/healthz、/v1/models 依然可用）。
+    // 生成失败（没权限之类）就保持原来的报错退出行为。
+    if (command == "serve") {
+        std::error_code exists_ec;
+        if (!std::filesystem::exists(path, exists_ec)) {
+            std::string gen_err;
+            if (slapi::write_default_config(path, gen_err)) {
+                fmt::print("已生成默认配置：{:s}，填上 provider 后即可转发\n",
+                            path.string().c_str());
+            } else {
+                LOG_ERROR("生成默认配置失败：{}", gen_err);
+            }
+        }
+    }
 
     if (!slapi::load_config(path, config, err)) {
         if (!config_optional || import_to.empty()) {
